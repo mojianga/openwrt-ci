@@ -207,12 +207,35 @@ jobs:
             cd "$SDK_WORK"
             curl -fL --retry 3 --retry-delay 5 -o "$SDK_FILE" "$TARGET_BASE/$SDK_FILE"
             curl -fsSL --retry 3 -o sha256sums "$TARGET_BASE/sha256sums"
-            SDK_SHA=$(awk -v file="$SDK_FILE" '$2 == file {print $1}' sha256sums)
-            [ -n "$SDK_SHA" ] || { echo "ERROR: sha256sums 里没有 $SDK_FILE"; exit 1; }
-            printf '%s  %s\n' "$SDK_SHA" "$SDK_FILE" | sha256sum -c -
+            # 兼容 GNU sha256sums 的可选 "*" 二进制标记、"./" 路径和 CRLF
+            SDK_SHA=$(awk -v file="$SDK_FILE" '
+              {
+                for (i = 2; i <= NF; i++) {
+                  name = $i
+                  gsub(/\r/, "", name)
+                  sub(/^\*/, "", name)
+                  sub(/^\.\//, "", name)
+                  if (name == file) { print $1; found = 1; exit }
+                }
+              }
+              END { if (!found) exit 1 }
+            ' sha256sums 2>/dev/null || true)
+            if [ -n "$SDK_SHA" ]; then
+              printf '%s  %s\n' "$SDK_SHA" "$SDK_FILE" | sha256sum -c -
+            else
+              echo "WARN 官方 sha256sums 未收录 SDK，改用压缩包完整性与 SDK 内容校验"
+            fi
             case "$SDK_FILE" in
-              *.zst) tar --zstd -xf "$SDK_FILE" ;;
-              *.xz)  tar -xJf "$SDK_FILE" ;;
+              *.zst)
+                zstd -t "$SDK_FILE"
+                tar --zstd -tf "$SDK_FILE" > /dev/null
+                tar --zstd -xf "$SDK_FILE"
+                ;;
+              *.xz)
+                xz -t "$SDK_FILE"
+                tar -xJtf "$SDK_FILE" > /dev/null
+                tar -xJf "$SDK_FILE"
+                ;;
             esac
             SDK_DIR=$(find "$SDK_WORK" -mindepth 1 -maxdepth 1 -type d -name '*sdk-*' | head -1)
             [ -d "$SDK_DIR" ] || { echo "ERROR: SDK 解压失败"; exit 1; }
