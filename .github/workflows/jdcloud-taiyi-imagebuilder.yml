@@ -5,14 +5,12 @@ name: jdcloud-taiyi-imagebuilder
 #  OpenWrt 官方 snapshot ImageBuilder（该机型官方没有正式版，只能跟 snapshot）
 # ---------------------------------------------------------------------------
 #  预装软件（开关优先级：dispatch 输入 > 仓库变量 > 默认值）
-#    ENABLE_MOMO=false      momo + luci-app-momo + sing-box（momo 依赖 sing-box，绑一起；默认不装）
 #    ENABLE_EASYTIER=true   EasyTier（noweb）+ luci-app-easytier + 中文
 #    ENABLE_MEOW=true       meow-rs（Rust 版 mihomo）+ luci-app-meow
+#    ENABLE_HONK=true       honk + luci-app-honk + doona + 中文（默认安装，服务默认不启动）
 #
-#  sing-box 不用 feed 版本：始终取 SagerNet/sing-box 最新 release 的 linux-arm64-musl 构建
-#  （OpenWrt 是 musl libc，glibc 动态链接版跑不起来；没有 -musl 资产时退回通用版并做 ELF 检查），
-#  覆盖 /usr/bin/sing-box（momo / EasyTier / meow 同样都取各自上游 latest，无需指定版本）
-#  momo 走自建签名 feed，公钥预置在 /etc/apk/keys/momo.pem
+#  honk 走 daeuniverse 签名 feed；用同批官方 snapshot SDK 生成精确匹配内核的 vmlinux-btf
+#  EasyTier / meow 取各自上游 latest，无需指定版本
 #
 #  刷机前提：官方 profile 只有 sysupgrade / initramfs，没有 factory
 #    需先刷第三方 U-Boot（uboot-ipq60xx-emmc-jdcloud_re-cs-07.bin，machid 0x8030202）
@@ -26,16 +24,16 @@ on:
         description: '默认 LAN IP'
         required: false
         default: '192.168.22.1'
-      enable_momo:
-        description: 'momo + sing-box（默认不装）；留空=仓库变量 ENABLE_MOMO 或默认 false'
-        required: false
-        default: ''
       enable_easytier:
         description: 'EasyTier；留空=仓库变量 ENABLE_EASYTIER 或默认 true'
         required: false
         default: ''
       enable_meow:
         description: 'meow-rs；留空=仓库变量 ENABLE_MEOW 或默认 true'
+        required: false
+        default: ''
+      enable_honk:
+        description: 'honk + LuCI + doona；留空=仓库变量 ENABLE_HONK 或默认 true'
         required: false
         default: ''
       extra_packages:
@@ -61,6 +59,7 @@ env:
   PROFILE: jdcloud_re-cs-07
   PKG_ARCH: aarch64_cortex-a53
   DEVICE_NAME: jdcloud-re-cs-07
+  TARGET_PATH: qualcommax/ipq60xx
   RELEASE_TAG: jdcloud-taiyi-snapshot
   IB_BASE_URL: https://downloads.openwrt.org/snapshots
   IB_PREFIX: openwrt
@@ -70,14 +69,9 @@ env:
   EXTRA_PKGS: ${{ github.event.inputs.extra_packages }}
 
   # ---- 软件开关（dispatch 输入 > 仓库变量 > 默认值）----
-  ENABLE_MOMO: ${{ github.event.inputs.enable_momo || vars.ENABLE_MOMO || 'false' }}
   ENABLE_EASYTIER: ${{ github.event.inputs.enable_easytier || vars.ENABLE_EASYTIER || 'true' }}
   ENABLE_MEOW: ${{ github.event.inputs.enable_meow || vars.ENABLE_MEOW || 'true' }}
-
-  # ---- 版本：三个软件都直接取上游 latest，不需要指定 ----
-
-  # ---- momo 签名 apk feed ----
-  MOMO_FEED_BASE: https://momomomo.pages.dev
+  ENABLE_HONK: ${{ github.event.inputs.enable_honk || vars.ENABLE_HONK || 'true' }}
 
   # ---- 包列表 ----
   # LuCI 框架 + 模块 + 主题 + web 服务；透明代理要 nft-socket / nft-tproxy；TUN 要 kmod-tun
@@ -105,7 +99,8 @@ jobs:
         run: |
           sudo -E apt-get -y update
           sudo -E apt-get -y install --no-install-recommends \
-            zstd unzip jq curl git make file python3 gcc libc6-dev binutils
+            zstd xz-utils unzip jq curl git make file python3 gcc libc6-dev binutils \
+            dwarves build-essential bzip2 perl rsync gawk
 
       - name: '[setup] 下载 ImageBuilder'
         run: |
@@ -121,8 +116,8 @@ jobs:
           IB=$(ls -d "$PWD"/*imagebuilder-* | head -1)
           [ -d "$IB" ] || { echo "ERROR: 解压后没找到 ImageBuilder 目录"; ls -al; exit 1; }
 
-          # 本流程按 apk 体系（25.12+/snapshot）走，opkg 时代的不支持
-          [ -f "$IB/repositories" ] || { echo "ERROR: 这个 ImageBuilder 是 opkg 体系"; exit 1; }
+          # 本流程只按官方 snapshot 的 apk 体系走
+          [ -f "$IB/repositories" ] || { echo "ERROR: 这个 snapshot ImageBuilder 不是 apk 体系"; exit 1; }
 
           # IB 默认不产 initramfs，而首次刷机要靠它引导，显式打开
           if [ -f "$IB/.config" ]; then
@@ -169,109 +164,157 @@ jobs:
           echo "LAN IP = $LAN_IP"
 
       # =====================================================================
-      #  momo（含 luci-app-momo）
+      #  honk（签名 feed + LuCI + doona；snapshot 自构建匹配内核的 BTF）
       # =====================================================================
-      - name: '[momo] 接入 apk feed'
-        if: env.ENABLE_MOMO == 'true'
+      - name: '[honk] 接入签名 feed 并准备内核 BTF'
+        if: env.ENABLE_HONK == 'true'
         run: |
           set -euo pipefail
           cd "$IB_DIR"
 
-          # 本流程固定跟 snapshot，所以 momo 用 SNAPSHOT 分支
-          BRANCH=SNAPSHOT
-          FEED="${MOMO_FEED_BASE}/${BRANCH}/${PKG_ARCH}/momo"
-          echo "momo feed = $FEED"
+          FEED_ROOT="https://openwrt.daeuniverse.org/25.12"
+          PKG_FEED="$FEED_ROOT/packages/$PKG_ARCH"
+          curl -fsI --retry 2 "$PKG_FEED/packages.adb" > /dev/null \
+            || { echo "ERROR: daeuniverse 没有 $PKG_ARCH 的 honk feed"; exit 1; }
 
-          # packages.adb 是压缩 ADB，没法 grep 包名；feed 另外提供 index.json
-          curl -fsI --retry 2 "${FEED}/packages.adb" > /dev/null \
-            || { echo "ERROR: ${FEED}/packages.adb 不存在"; exit 1; }
-          curl -fsSL --retry 3 -o momo.index.json "${FEED}/index.json" \
-            || { echo "ERROR: 取不到 ${FEED}/index.json"; exit 1; }
-          for P in momo luci-app-momo; do
-            jq -e --arg p "$P" '.packages[$p]' momo.index.json > /dev/null \
-              || { echo "ERROR: momo feed 里没有包 $P"; jq -r '.packages | keys[]' momo.index.json; exit 1; }
-          done
+          curl -fsSL --retry 3 -o daeuniverse-public-key.pem \
+            https://openwrt.daeuniverse.org/public-key.pem
+          mkdir -p keys "$GITHUB_WORKSPACE/files/etc/apk/keys" \
+            "$GITHUB_WORKSPACE/files/etc/apk/repositories.d"
+          cp -f daeuniverse-public-key.pem keys/daeuniverse.pem
+          cp -f daeuniverse-public-key.pem "$GITHUB_WORKSPACE/files/etc/apk/keys/daeuniverse.pem"
 
-          MOMO_PKGS="momo luci-app-momo"
-          if jq -e '.packages["luci-i18n-momo-zh-cn"]' momo.index.json > /dev/null; then
-            MOMO_PKGS="$MOMO_PKGS luci-i18n-momo-zh-cn"
-          else
-            echo "WARN momo feed 里没有 luci-i18n-momo-zh-cn，界面只有英文"
-          fi
-          {
-            echo "MOMO_PKGS=$MOMO_PKGS"
-            echo "MOMO_BRANCH=$BRANCH"
-          } >> "$GITHUB_ENV"
+          # @daeuniverse 防止依赖解析时误选其他 feed 的同名包
+          grep -qF "@daeuniverse $PKG_FEED/packages.adb" repositories \
+            || echo "@daeuniverse $PKG_FEED/packages.adb" >> repositories
+          echo "@daeuniverse $PKG_FEED/packages.adb" \
+            > "$GITHUB_WORKSPACE/files/etc/apk/repositories.d/daeuniverse.list"
 
-          # 构建期：源写进 repositories，公钥放 keys/（组装时会被装到 /etc/apk/keys/）
-          grep -qF "$FEED/packages.adb" repositories || echo "$FEED/packages.adb" >> repositories
-          curl -fsSL --retry 3 -o public-key.pem "${MOMO_FEED_BASE}/public-key.pem"
-          mkdir -p keys
-          cp -f public-key.pem keys/momo.pem
+          HONK_PKGS="honk@daeuniverse luci-app-honk@daeuniverse luci-i18n-daeuniverse-zh-cn@daeuniverse vmlinux-btf"
+          echo "HONK_PKGS=$HONK_PKGS" >> "$GITHUB_ENV"
 
-          # 刷机后：公钥 + 源也放进固件，apk update / 装语言包不用再跑 feed.sh
-          # 注意这里已经 cd 到 IB 目录，FILES 必须用 GITHUB_WORKSPACE 的绝对路径
-          mkdir -p "$GITHUB_WORKSPACE/files/etc/apk/keys" "$GITHUB_WORKSPACE/files/etc/apk/repositories.d"
-          cp -f public-key.pem "$GITHUB_WORKSPACE/files/etc/apk/keys/momo.pem"
-          echo "$FEED/packages.adb" > "$GITHUB_WORKSPACE/files/etc/apk/repositories.d/momo.list"
+          # 官方流程：SDK 内核头文件 + shadow BTF stubs + pahole，不编译整个内核
+            TARGET_BASE="$IB_BASE_URL/targets/$TARGET_PATH"
+            KERNEL_VERSION=$(curl -fsSL --retry 3 "$TARGET_BASE/profiles.json" | jq -r '.linux_kernel.version // empty')
+            [ -n "$KERNEL_VERSION" ] || { echo "ERROR: 取不到 snapshot 内核版本"; exit 1; }
 
-          # 万一这个 IB 不认 keys/，用 --allow-untrusted 兜底
-          sed -i 's|[$](APK) add --arch|$(APK) add --allow-untrusted --arch|' Makefile
-          grep -q "allow-untrusted" Makefile || echo "WARN Makefile 里没匹配到 apk add --arch"
+            SDK_INDEX=$(curl -fsSL --retry 3 "$TARGET_BASE/")
+            SDK_FILE=$(printf '%s\n' "$SDK_INDEX" | grep -oE 'openwrt-sdk-[^"<>]+\.tar\.(zst|xz)' | head -1)
+            [ -n "$SDK_FILE" ] || { echo "ERROR: $TARGET_BASE 没有 SDK"; exit 1; }
+            SDK_WORK="$RUNNER_TEMP/honk-sdk"
+            FEED_SRC="$RUNNER_TEMP/honk-feed-src"
+            mkdir -p "$SDK_WORK"
+            cd "$SDK_WORK"
+            curl -fL --retry 3 --retry-delay 5 -o "$SDK_FILE" "$TARGET_BASE/$SDK_FILE"
+            curl -fsSL --retry 3 -o sha256sums "$TARGET_BASE/sha256sums"
+            SDK_SHA=$(awk -v file="$SDK_FILE" '$2 == file {print $1}' sha256sums)
+            [ -n "$SDK_SHA" ] || { echo "ERROR: sha256sums 里没有 $SDK_FILE"; exit 1; }
+            printf '%s  %s\n' "$SDK_SHA" "$SDK_FILE" | sha256sum -c -
+            case "$SDK_FILE" in
+              *.zst) tar --zstd -xf "$SDK_FILE" ;;
+              *.xz)  tar -xJf "$SDK_FILE" ;;
+            esac
+            SDK_DIR=$(find "$SDK_WORK" -mindepth 1 -maxdepth 1 -type d -name '*sdk-*' | head -1)
+            [ -d "$SDK_DIR" ] || { echo "ERROR: SDK 解压失败"; exit 1; }
+            git clone --depth 1 https://github.com/daeuniverse/openwrt-packages.git "$FEED_SRC"
 
-      - name: '[momo] 换上游 sing-box 二进制（musl）'
-        if: env.ENABLE_MOMO == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
+            KDIR=""
+            while IFS= read -r candidate; do
+              if [ -f "$candidate/include/generated/autoconf.h" ]; then
+                KDIR="$candidate"
+                break
+              fi
+            done < <(find "$SDK_DIR/build_dir" -maxdepth 4 -type d -path '*linux-*/linux-*' | sort)
+            [ -n "$KDIR" ] || { echo "ERROR: SDK 里没有准备好的内核头文件"; exit 1; }
+            [ "${KDIR##*/linux-}" = "$KERNEL_VERSION" ] \
+              || { echo "ERROR: SDK 内核 ${KDIR##*/linux-} 与 profiles.json 的 $KERNEL_VERSION 不一致"; exit 1; }
 
-          # 始终取上游 latest；顺带拿到资产清单，文件名按实际 release 挑，不靠猜
-          REL=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                 https://api.github.com/repos/SagerNet/sing-box/releases/latest)
-          TAG=$(printf '%s' "$REL" | jq -r '.tag_name')
-          [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "ERROR: 取 sing-box 版本失败"; exit 1; }
-          VER="${TAG#v}"
-          echo "sing-box = $TAG"
+            KERNEL_RELEASE=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' \
+              "$KDIR/include/generated/utsrelease.h")
+            [ -n "$KERNEL_RELEASE" ] || { echo "ERROR: 取不到 KERNEL_RELEASE"; exit 1; }
+            CROSS_GCC=$(find "$SDK_DIR"/staging_dir/toolchain-*/bin -maxdepth 1 \
+              -name '*-openwrt-linux-musl-gcc' | head -1)
+            [ -n "$CROSS_GCC" ] || { echo "ERROR: SDK 里没有交叉编译器"; exit 1; }
+            CROSS_PREFIX="${CROSS_GCC%gcc}"
+            export STAGING_DIR=$(find "$SDK_DIR/staging_dir" -mindepth 1 -maxdepth 1 \
+              -type d -name 'target-*' | head -1)
+            export STAGING_DIR_HOST="$SDK_DIR/staging_dir/host"
+            [ -d "$STAGING_DIR" ] || { echo "ERROR: SDK 里没有 target staging_dir"; exit 1; }
 
-          # 本机是 OpenWrt（musl libc）：必须用 -musl 构建，glibc 动态链接版刷进去直接跑不起来
-          # 老 release 没有 -musl 时退回通用版，由下面的 ELF 解释器检查兜底
-          ASSETS=$(printf '%s' "$REL" | jq -r '.assets[].name')
-          SB_ASSET=$(printf '%s\n' "$ASSETS" | grep -Ex "sing-box-${VER}-linux-arm64-musl\.tar\.gz" | head -1 || true)
-          if [ -z "$SB_ASSET" ]; then
-            SB_ASSET=$(printf '%s\n' "$ASSETS" | grep -Ex "sing-box-${VER}-linux-arm64\.tar\.gz" | head -1 || true)
-            [ -n "$SB_ASSET" ] && echo "WARN 上游没有 ${VER} 的 linux-arm64-musl，退回 $SB_ASSET"
-          fi
-          [ -n "$SB_ASSET" ] || {
-            echo "ERROR: release 里没有 linux-arm64 资产，现有 arm64 资产："
-            printf '%s\n' "$ASSETS" | grep arm64 || true
-            exit 1
-          }
-          echo "asset = $SB_ASSET"
+            CC="${CROSS_PREFIX}gcc"
+            btf_cflags=(
+              -nostdinc
+              -isystem "$("$CC" -print-file-name=include)"
+              -D__KERNEL__
+              -include "$KDIR/include/linux/kconfig.h"
+            )
+            for extra in "$KDIR/include/linux/compiler-version.h" "$KDIR/include/linux/compiler_types.h"; do
+              [ ! -f "$extra" ] || btf_cflags+=(-include "$extra")
+            done
+            btf_cflags+=(
+              -I"$KDIR/arch/arm64/include"
+              -I"$KDIR/arch/arm64/include/generated"
+              -I"$KDIR/include"
+              -I"$KDIR/include/generated"
+              -I"$KDIR/arch/arm64/include/uapi"
+              -I"$KDIR/arch/arm64/include/generated/uapi"
+              -I"$KDIR/include/uapi"
+              -I"$KDIR/include/generated/uapi"
+              -I"$KDIR"
+              -mcpu=cortex-a53
+              -std=gnu11 -funsigned-char -fshort-wchar -fno-common -fno-PIE
+              -O2 -g -gdwarf-4 -fno-eliminate-unused-debug-types
+              -Wno-error -Wno-unused-function -Wno-unused-variable
+            )
 
-          URL="https://github.com/SagerNet/sing-box/releases/download/${TAG}/${SB_ASSET}"
-          mkdir -p sb
-          curl -fL --retry 3 --retry-delay 5 -o sb/sing-box.tar.gz "$URL" \
-            || { echo "ERROR: 下载失败 $URL"; exit 1; }
+            OUT="$RUNNER_TEMP/honk-btf"
+            mkdir -p "$OUT"
+            "$CC" "${btf_cflags[@]}" -c "$FEED_SRC/src/shadow_btf_core.c" -o "$OUT/shadow_btf_core.o"
+            for unit in modules private; do
+              if ! "$CC" "${btf_cflags[@]}" -c "$FEED_SRC/src/shadow_btf_${unit}.c" \
+                -o "$OUT/shadow_btf_${unit}.o" 2> "$OUT/shadow_btf_${unit}.err"; then
+                echo "WARN shadow_btf_${unit}.c 不适用于此 target，按官方流程跳过"
+                sed -n '1,20p' "$OUT/shadow_btf_${unit}.err" || true
+                rm -f "$OUT/shadow_btf_${unit}.o"
+              fi
+            done
+            "${CROSS_PREFIX}ld" -r -o "$OUT/shadow_btf.o" "$OUT"/shadow_btf_*.o
+            "${CROSS_PREFIX}readelf" -S "$OUT/shadow_btf.o" | grep -q '\.debug_info' \
+              || { echo "ERROR: BTF stub 没有 DWARF 信息"; exit 1; }
 
-          tar -xzf sb/sing-box.tar.gz -C sb
-          SB=$(find sb -type f -name sing-box | head -1)
-          [ -n "$SB" ] || { echo "ERROR: 压缩包里没有 sing-box 二进制"; exit 1; }
-          file -b "$SB" | grep -q aarch64 || { echo "ERROR: 不是 aarch64 二进制"; file "$SB"; exit 1; }
-          # 兜死：动态链接且解释器是 glibc 的一律拒收（musl 版是 /lib/ld-musl-aarch64.so.1 或静态）
-          if file -b "$SB" | grep -qi 'ld-linux'; then
-            echo "ERROR: 这是 glibc 动态链接的二进制，OpenWrt(musl) 上跑不起来：$SB_ASSET"
-            file "$SB"
-            exit 1
-          fi
+            if pahole --help 2>&1 | grep -q -- '--btf_encode_detached'; then
+              pahole --btf_encode_detached="$OUT/vmlinux" "$OUT/shadow_btf.o"
+            else
+              pahole -J "$OUT/shadow_btf.o"
+              "${CROSS_PREFIX}objcopy" --dump-section .BTF="$OUT/vmlinux" "$OUT/shadow_btf.o"
+            fi
+            [ -s "$OUT/vmlinux" ] || { echo "ERROR: pahole 没有生成 BTF"; exit 1; }
+            [ "$(od -An -tx1 -N2 "$OUT/vmlinux" | tr -d ' \n')" = "9feb" ] \
+              || { echo "ERROR: 生成的文件不是 raw BTF"; exit 1; }
+            pahole -C sk_buff "$OUT/shadow_btf.o" > /dev/null
 
-          # FILES 在包安装之后铺进 rootfs，所以这份一定盖掉 feed 里的旧版本
-          install -m 0755 "$SB" files/usr/bin/sing-box
-          {
-            echo "SINGBOX_TAG=$TAG"
-            echo "SINGBOX_ASSET=$SB_ASSET"
-            echo "SINGBOX_SHA=$(sha256sum files/usr/bin/sing-box | cut -d' ' -f1)"
-          } >> "$GITHUB_ENV"
+            # 用同一 SDK 打出带精确 kernel vermagic 依赖的 apk，不能用 builtin 占位包
+            cd "$SDK_DIR"
+            printf 'src-link local %s\n' "$FEED_SRC" > feeds.conf
+            ./scripts/feeds update local
+            ./scripts/feeds install -p local vmlinux-btf
+            echo 'CONFIG_PACKAGE_vmlinux-btf=m' >> .config
+            make defconfig
+            VMLINUX_BTF_VERSION="$KERNEL_VERSION" \
+            VMLINUX_BTF_KERNEL_RELEASE="$KERNEL_RELEASE" \
+            VMLINUX_BTF_SRC="$OUT/vmlinux" \
+              make package/vmlinux-btf/compile V=s
+            BTF_APK=$(find "$SDK_DIR/bin/packages" -type f -name 'vmlinux-btf-*.apk' | head -1)
+            [ -n "$BTF_APK" ] || { echo "ERROR: 没有生成 vmlinux-btf apk"; exit 1; }
+            mkdir -p "$IB_DIR/packages"
+            cp -f "$BTF_APK" "$IB_DIR/packages/$(basename "$BTF_APK")"
+
+            # 本地 BTF 包未签名；feed 包仍由上面的 daeuniverse 公钥验签
+            sed -i 's|[$](APK) add --arch|$(APK) add --allow-untrusted --arch|' "$IB_DIR/Makefile"
+            {
+              echo "HONK_BTF_SOURCE=sdk-$KERNEL_RELEASE"
+              echo "HONK_BTF_SHA=$(sha256sum "$OUT/vmlinux" | cut -d' ' -f1)"
+            } >> "$GITHUB_ENV"
 
       # =====================================================================
       #  meow（可选）
@@ -383,25 +426,12 @@ jobs:
           cd "$IB_DIR"
           mkdir -p packages
 
-          # ImageBuilder 的顺序是「先 apk add 装包，最后 prepare_rootfs 铺 FILES」
-          # （include/image.mk: target-dir-% -> include/rootfs.mk: prepare_rootfs 第一行 file_copy）
-          # 所以这里先确认 FILES 里那份 sing-box 还在、且就是刚下载的版本，
-          # 否则 build 出来会静默变回 feed 里的旧版本
-          if [ "${ENABLE_MOMO:-false}" = "true" ]; then
-            [ -f "$GITHUB_WORKSPACE/files/usr/bin/sing-box" ] \
-              || { echo "ERROR: FILES 里没有 sing-box 二进制"; exit 1; }
-            [ "$(sha256sum "$GITHUB_WORKSPACE/files/usr/bin/sing-box" | cut -d' ' -f1)" = "$SINGBOX_SHA" ] \
-              || { echo "ERROR: FILES 里的 sing-box 与下载的不一致"; exit 1; }
-            echo "  OK  FILES/sing-box = $SINGBOX_TAG"
-          fi
-
           PACKAGES="$(printf '%s %s' "$PKGS" "${EXTRA_PKGS:-}")"
-          # momo 与 sing-box 绑定安装
-          if [ "${ENABLE_MOMO:-false}" = "true" ]; then
-            PACKAGES="$PACKAGES $MOMO_PKGS sing-box"
-          fi
           if [ "${ENABLE_MEOW:-false}" = "true" ]; then
             PACKAGES="$PACKAGES meow luci-app-meow"
+          fi
+          if [ "${ENABLE_HONK:-false}" = "true" ]; then
+            PACKAGES="$PACKAGES $HONK_PKGS"
           fi
           echo "PACKAGES=$PACKAGES"
 
@@ -453,49 +483,13 @@ jobs:
 
           # ---- 基础包 ----
           PKG_CHECK="luci-base luci-i18n-base-zh-cn kmod-tun kmod-mtd-rw kmod-nft-tproxy kmod-nft-socket"
-          if [ "${ENABLE_MOMO:-false}" = "true" ]; then
-            PKG_CHECK="$PKG_CHECK $MOMO_PKGS"
-          fi
           if [ "${ENABLE_MEOW:-false}" = "true" ]; then
             PKG_CHECK="$PKG_CHECK meow luci-app-meow"
           fi
-          for P in $PKG_CHECK; do pkg "$P"; done
-
-          # ---- 透明代理 ----
-          if [ "${ENABLE_MOMO:-false}" = "true" ]; then
-            need /usr/bin/sing-box
-            if file -b "$T/usr/bin/sing-box" 2>/dev/null | grep -q aarch64; then
-              SB_SHA=$(sha256sum "$T/usr/bin/sing-box" | cut -d' ' -f1)
-              if [ "$SB_SHA" = "$SINGBOX_SHA" ]; then
-                if file -b "$T/usr/bin/sing-box" | grep -qi 'ld-linux'; then
-                  echo "  MISS sing-box 是 glibc 动态链接版，OpenWrt(musl) 跑不起来"; fail=1
-                else
-                  echo "  OK   sing-box $SINGBOX_TAG（${SINGBOX_ASSET:-上游二进制} 已覆盖）"
-                fi
-              else
-                echo "  MISS sing-box 不是上游 $SINGBOX_TAG 那份"; fail=1
-              fi
-            else
-              echo "  MISS sing-box 不是 aarch64"; fail=1
-            fi
-
-            MOMO_MENU=""
-            for M in /usr/share/luci/menu.d/luci-app-momo.json \
-                     /usr/share/luci/menu.d/momo.json \
-                     /usr/lib/lua/luci/controller/momo.lua; do
-              if [ -e "$T$M" ]; then MOMO_MENU=$M; break; fi
-            done
-            if [ -n "$MOMO_MENU" ]; then
-              echo "  OK   LuCI 菜单 -> $MOMO_MENU"
-            else
-              echo "  MISS 没找到 luci-app-momo 的菜单文件"; fail=1
-            fi
-            need /etc/apk/keys/momo.pem
-          else
-            if [ -e "$T/usr/bin/sing-box" ]; then
-              echo "  MISS 没开 ENABLE_MOMO，rootfs 里却有 sing-box"; fail=1
-            fi
+          if [ "${ENABLE_HONK:-false}" = "true" ]; then
+            PKG_CHECK="$PKG_CHECK honk luci-app-honk luci-lib-daeuniverse luci-i18n-daeuniverse-zh-cn vmlinux-btf"
           fi
+          for P in $PKG_CHECK; do pkg "$P"; done
 
           # ---- meow（可选）----
           if [ "${ENABLE_MEOW:-false}" = "true" ]; then
@@ -525,6 +519,38 @@ jobs:
           else
             if [ -e "$T/usr/bin/easytier-core" ]; then
               echo "  MISS 没开 ENABLE_EASYTIER，rootfs 里却有 easytier"; fail=1
+            fi
+          fi
+
+          # ---- honk（可选）----
+          if [ "${ENABLE_HONK:-false}" = "true" ]; then
+            for F in /usr/bin/honk-core /etc/init.d/honk /etc/config/honk \
+                     /etc/honk/config.dae /etc/apk/keys/daeuniverse.pem \
+                     /usr/share/luci/menu.d/luci-app-honk.json \
+                     /usr/share/honk/geoip.dat /usr/share/honk/geosite.dat \
+                     /usr/lib/debug/boot/vmlinux; do need "$F"; done
+            if file -b "$T/usr/bin/honk-core" 2>/dev/null | grep -q aarch64 \
+              && ! file -b "$T/usr/bin/honk-core" | grep -qi 'ld-linux'; then
+              echo "  OK   honk-core aarch64/musl"
+            else
+              echo "  MISS honk-core 不是 aarch64/musl"; fail=1
+            fi
+            if [ "$(od -An -tx1 -N2 "$T/usr/lib/debug/boot/vmlinux" 2>/dev/null | tr -d ' \n')" = "9feb" ]; then
+              echo "  OK   vmlinux raw BTF（${HONK_BTF_SOURCE:-unknown}）"
+            else
+              echo "  MISS vmlinux 不是 raw BTF"; fail=1
+            fi
+            if [ -n "${HONK_BTF_SHA:-}" ]; then
+              [ "$(sha256sum "$T/usr/lib/debug/boot/vmlinux" | cut -d' ' -f1)" = "$HONK_BTF_SHA" ] \
+                && echo "  OK   BTF 与 SDK 构建产物一致" \
+                || { echo "  MISS BTF 与 SDK 构建产物不一致"; fail=1; }
+            fi
+            HONK_VERSION=$(awk '$0 == "P:honk" {p=1; next} p && /^V:/ {sub(/^V:/, ""); print; exit}' \
+              "$T/lib/apk/db/installed")
+            echo "HONK_VERSION=${HONK_VERSION:-unknown}" >> "$GITHUB_ENV"
+          else
+            if [ -e "$T/usr/bin/honk-core" ]; then
+              echo "  MISS 没开 ENABLE_HONK，rootfs 里却有 honk"; fail=1
             fi
           fi
 
@@ -577,10 +603,9 @@ jobs:
             echo "device  : JDCloud ${DEVICE_NAME} (${PROFILE})"
             echo "source  : ${OPENWRT_DISTRIB} (${OPENWRT_BUILD})"
             echo "lan ip  : ${LAN_IP}"
-            echo "momo    : ${MOMO_PKGS:-disabled} (branch ${MOMO_BRANCH:-n/a})"
-            echo "singbox : ${SINGBOX_TAG:-disabled} (${SINGBOX_ASSET:-n/a})"
             echo "easytier: ${EASYTIER_TAG:-disabled}"
             echo "meow    : ${MEOW_TAG:-disabled}"
+            echo "honk    : ${HONK_VERSION:-disabled} (BTF ${HONK_BTF_SOURCE:-n/a})"
             echo "build   : $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             echo "packages: ${PKGS_FINAL}"
           } > "$OUT/build-info.txt"
@@ -591,7 +616,7 @@ jobs:
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ env.RELEASE_TAG }}
-          name: JDCloud Taiyi RE-CS-07 (easytier + meow)
+          name: JDCloud Taiyi RE-CS-07 (honk + easytier + meow)
           artifacts: out/*
           allowUpdates: true
           removeArtifacts: true
@@ -601,16 +626,19 @@ jobs:
             构建源：${{ env.OPENWRT_DISTRIB }}（${{ env.OPENWRT_BUILD }}）｜ profile `jdcloud_re-cs-07` ｜ 默认 LAN `${{ env.LAN_IP }}`（中文界面）
 
             **预装**
+            - honk `${{ env.HONK_VERSION }}` + luci-app-honk + doona + 中文（含匹配内核的 BTF）
             - meow-rs `${{ env.MEOW_TAG }}` + luci-app-meow
             - EasyTier `${{ env.EASYTIER_TAG }}` noweb（中文）
             - kmod：tun / mtd-rw / nft-tproxy / nft-socket / nft-nat / nft-fib / inet-diag / fs-f2fs
 
+            **honk**：`http://${{ env.LAN_IP }}` → 服务 → honk，默认仅安装、不启动，初始路由全部直连
+            - 先添加节点/订阅和路由，再在 LuCI 启动及设置开机启动
+            - doona：`http://${{ env.LAN_IP }}:9527/`（首次创建管理员；请用 LAN IP 访问）
+            - honk 当前为 Alpha，首次启用请保留其他管理方式
+
             **meow**：`http://${{ env.LAN_IP }}` → 服务 → Meow
             - 配置在 LuCI 里编辑（tproxy / redirect / TUN），默认不自启动
             - `meow -v` 可确认版本
-
-            **momo / sing-box**：默认不装。需要时把仓库变量 `ENABLE_MOMO` 设为 true，
-            构建会一并安装 sing-box（上游 linux-arm64 musl 构建，覆盖 feed 版本）
 
             **刷机**：U-Boot 引导 `initramfs-uImage.itb` → 系统里 `sysupgrade -n *-squashfs-sysupgrade.bin`
             需第三方 U-Boot `uboot-ipq60xx-emmc-jdcloud_re-cs-07.bin`（machid 0x8030202，别用 cs-02 的）
