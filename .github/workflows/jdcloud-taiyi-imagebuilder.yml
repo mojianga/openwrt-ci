@@ -6,11 +6,10 @@ name: jdcloud-taiyi-imagebuilder
 # ---------------------------------------------------------------------------
 #  预装软件（开关优先级：dispatch 输入 > 仓库变量 > 默认值）
 #    ENABLE_EASYTIER=true   EasyTier（noweb）+ luci-app-easytier + 中文
-#    ENABLE_MEOW=true       meow-rs（Rust 版 mihomo）+ luci-app-meow
 #    ENABLE_HONK=true       honk + luci-app-honk + doona + 中文（默认安装，服务默认不启动）
 #
 #  honk 走 daeuniverse 签名 feed；用同批官方 snapshot SDK 生成精确匹配内核的 vmlinux-btf
-#  EasyTier / meow 取各自上游 latest，无需指定版本
+#  EasyTier 取上游 latest，无需指定版本
 #
 #  刷机前提：官方 profile 只有 sysupgrade / initramfs，没有 factory
 #    需先刷第三方 U-Boot（uboot-ipq60xx-emmc-jdcloud_re-cs-07.bin，machid 0x8030202）
@@ -26,10 +25,6 @@ on:
         default: '192.168.22.1'
       enable_easytier:
         description: 'EasyTier；留空=仓库变量 ENABLE_EASYTIER 或默认 true'
-        required: false
-        default: ''
-      enable_meow:
-        description: 'meow-rs；留空=仓库变量 ENABLE_MEOW 或默认 true'
         required: false
         default: ''
       enable_honk:
@@ -70,7 +65,6 @@ env:
 
   # ---- 软件开关（dispatch 输入 > 仓库变量 > 默认值）----
   ENABLE_EASYTIER: ${{ github.event.inputs.enable_easytier || vars.ENABLE_EASYTIER || 'true' }}
-  ENABLE_MEOW: ${{ github.event.inputs.enable_meow || vars.ENABLE_MEOW || 'true' }}
   ENABLE_HONK: ${{ github.event.inputs.enable_honk || vars.ENABLE_HONK || 'true' }}
 
   # ---- 包列表 ----
@@ -340,60 +334,6 @@ jobs:
             } >> "$GITHUB_ENV"
 
       # =====================================================================
-      #  meow（可选）
-      # =====================================================================
-      - name: '[meow] 取 apk 并建本地索引'
-        if: env.ENABLE_MEOW == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          cd "$IB_DIR"
-          mkdir -p packages
-
-          # 始终取上游 latest
-          TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                 https://api.github.com/repos/meow-rs/meow-rs/releases/latest | jq -r '.tag_name')
-          [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "ERROR: 取 meow 版本失败"; exit 1; }
-          echo "meow = $TAG"
-
-          # 按资产名匹配，避开 .ipk / .sha256 / x86_64
-          ASSETS=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                    "https://api.github.com/repos/meow-rs/meow-rs/releases/tags/${TAG}" \
-                   | jq -r '.assets[].browser_download_url')
-          MEOW_APK=$(printf '%s\n' "$ASSETS" | grep -E "/meow_[^/]*_${PKG_ARCH}\.apk$" | head -1)
-          LUCI_APK=$(printf '%s\n' "$ASSETS" | grep -E "/luci-app-meow_[^/]*_all\.apk$" | head -1)
-          [ -n "$MEOW_APK" ] || { echo "ERROR: release 里没有 meow 的 ${PKG_ARCH} apk"; printf '%s\n' "$ASSETS"; exit 1; }
-          [ -n "$LUCI_APK" ] || { echo "ERROR: release 里没有 luci-app-meow 的 apk"; printf '%s\n' "$ASSETS"; exit 1; }
-
-          # 必须放在 packages/ 顶层：IB 的 package_index 只 glob packages/*.apk
-          curl -fL --retry 3 -o "packages/$(basename "$MEOW_APK")" "$MEOW_APK"
-          curl -fL --retry 3 -o "packages/$(basename "$LUCI_APK")" "$LUCI_APK"
-
-          # apk 按 <name>-<version>.apk 找包，上游却是 <name>_<ver>_<arch>.apk，不改名会报
-          #   ERROR: meow-x.y.z-r1: package mentioned in index not found
-          rename_apk() {  # $1=文件名 $2=架构后缀
-            f="$1"; a="$2"
-            case "$f" in
-              *_*_"${a}".apk)
-                n="${f%%_*}"; v="${f#*_}"; v="${v%_"${a}".apk}"
-                mv -f "packages/$f" "packages/${n}-${v}.apk"
-                echo "renamed: $f -> ${n}-${v}.apk"
-                ;;
-              *) echo "keep: $f" ;;
-            esac
-          }
-          rename_apk "$(basename "$MEOW_APK")" "$PKG_ARCH"
-          rename_apk "$(basename "$LUCI_APK")" "all"
-
-          # 包未签名 → apk add 补 --allow-untrusted
-          sed -i 's|[$](APK) add --arch|$(APK) add --allow-untrusted --arch|' Makefile
-          grep -q "allow-untrusted" Makefile || echo "WARN Makefile 里没匹配到 apk add --arch"
-
-          ls -lh packages/
-          echo "MEOW_TAG=$TAG" >> "$GITHUB_ENV"
-
-      # =====================================================================
       #  EasyTier（noweb + LuCI + 中文）
       # =====================================================================
       - name: '[easytier] 安装二进制 + LuCI + 中文'
@@ -450,9 +390,6 @@ jobs:
           mkdir -p packages
 
           PACKAGES="$(printf '%s %s' "$PKGS" "${EXTRA_PKGS:-}")"
-          if [ "${ENABLE_MEOW:-false}" = "true" ]; then
-            PACKAGES="$PACKAGES meow luci-app-meow"
-          fi
           if [ "${ENABLE_HONK:-false}" = "true" ]; then
             PACKAGES="$PACKAGES $HONK_PKGS"
           fi
@@ -506,28 +443,10 @@ jobs:
 
           # ---- 基础包 ----
           PKG_CHECK="luci-base luci-i18n-base-zh-cn kmod-tun kmod-mtd-rw kmod-nft-tproxy kmod-nft-socket"
-          if [ "${ENABLE_MEOW:-false}" = "true" ]; then
-            PKG_CHECK="$PKG_CHECK meow luci-app-meow"
-          fi
           if [ "${ENABLE_HONK:-false}" = "true" ]; then
             PKG_CHECK="$PKG_CHECK honk luci-app-honk luci-lib-daeuniverse luci-i18n-daeuniverse-zh-cn vmlinux-btf"
           fi
           for P in $PKG_CHECK; do pkg "$P"; done
-
-          # ---- meow（可选）----
-          if [ "${ENABLE_MEOW:-false}" = "true" ]; then
-            for F in /usr/bin/meow /etc/init.d/meow /etc/config/meow \
-                     /etc/meow/config.yaml /usr/share/meow/gateway.sh; do need "$F"; done
-            if file -b "$T/usr/bin/meow" 2>/dev/null | grep -q aarch64; then
-              echo "  OK   meow 架构 aarch64"
-            else
-              echo "  MISS meow 不是 aarch64"; fail=1
-            fi
-          else
-            if [ -e "$T/usr/bin/meow" ]; then
-              echo "  MISS 没开 ENABLE_MEOW，rootfs 里却有 meow"; fail=1
-            fi
-          fi
 
           # ---- EasyTier（可选）----
           if [ "${ENABLE_EASYTIER:-false}" = "true" ]; then
@@ -627,7 +546,6 @@ jobs:
             echo "source  : ${OPENWRT_DISTRIB} (${OPENWRT_BUILD})"
             echo "lan ip  : ${LAN_IP}"
             echo "easytier: ${EASYTIER_TAG:-disabled}"
-            echo "meow    : ${MEOW_TAG:-disabled}"
             echo "honk    : ${HONK_VERSION:-disabled} (BTF ${HONK_BTF_SOURCE:-n/a})"
             echo "build   : $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             echo "packages: ${PKGS_FINAL}"
@@ -639,7 +557,7 @@ jobs:
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ env.RELEASE_TAG }}
-          name: JDCloud Taiyi RE-CS-07 (honk + easytier + meow)
+          name: JDCloud Taiyi RE-CS-07 (honk + easytier)
           artifacts: out/*
           allowUpdates: true
           removeArtifacts: true
@@ -650,7 +568,6 @@ jobs:
 
             **预装**
             - honk `${{ env.HONK_VERSION }}` + luci-app-honk + doona + 中文（含匹配内核的 BTF）
-            - meow-rs `${{ env.MEOW_TAG }}` + luci-app-meow
             - EasyTier `${{ env.EASYTIER_TAG }}` noweb（中文）
             - kmod：tun / mtd-rw / nft-tproxy / nft-socket / nft-nat / nft-fib / inet-diag / fs-f2fs
 
@@ -658,10 +575,6 @@ jobs:
             - 先添加节点/订阅和路由，再在 LuCI 启动及设置开机启动
             - doona：`http://${{ env.LAN_IP }}:9527/`（首次创建管理员；请用 LAN IP 访问）
             - honk 当前为 Alpha，首次启用请保留其他管理方式
-
-            **meow**：`http://${{ env.LAN_IP }}` → 服务 → Meow
-            - 配置在 LuCI 里编辑（tproxy / redirect / TUN），默认不自启动
-            - `meow -v` 可确认版本
 
             **刷机**：U-Boot 引导 `initramfs-uImage.itb` → 系统里 `sysupgrade -n *-squashfs-sysupgrade.bin`
             需第三方 U-Boot `uboot-ipq60xx-emmc-jdcloud_re-cs-07.bin`（machid 0x8030202，别用 cs-02 的）
