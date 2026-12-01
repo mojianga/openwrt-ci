@@ -7,8 +7,12 @@ name: jdcloud-taiyi-imagebuilder
 #  预装软件（开关优先级：dispatch 输入 > 仓库变量 > 默认值）
 #    ENABLE_EASYTIER=true   EasyTier（noweb）+ luci-app-easytier + 中文
 #    ENABLE_HONK=true       honk + luci-app-honk + doona + 中文（默认安装，服务默认不启动）
+#    ENABLE_SINGBOX=true    momo + luci-app-momo + 中文 + 上游最新 sing-box 二进制替换
+#    ENABLE_MEOW=true       meow (a53 apk) + luci-app-meow（默认安装，服务默认不启动）
 #
 #  honk 走 daeuniverse 签名 feed；用同批官方 snapshot SDK 生成精确匹配内核的 vmlinux-btf
+#  momo 走 momomomo.pages.dev 签名 feed，并用 SagerNet/sing-box 的 openwrt_aarch64_cortex-a53 包替换 /usr/bin/sing-box
+#  meow 走 meow-rs/meow-rs 最新 release 的 aarch64_cortex-a53.apk 与 luci-app-meow_all.apk
 #  EasyTier 取上游 latest，无需指定版本
 #
 #  刷机前提：官方 profile 只有 sysupgrade / initramfs，没有 factory
@@ -29,6 +33,14 @@ on:
         default: ''
       enable_honk:
         description: 'honk + LuCI + doona；留空=仓库变量 ENABLE_HONK 或默认 true'
+        required: false
+        default: ''
+      enable_singbox:
+        description: 'sing-box + momo (LuCI)；留空=仓库变量 ENABLE_SINGBOX 或默认 true'
+        required: false
+        default: ''
+      enable_meow:
+        description: 'meow + luci-app-meow；留空=仓库变量 ENABLE_MEOW 或默认 true'
         required: false
         default: ''
       extra_packages:
@@ -66,10 +78,12 @@ env:
   # ---- 软件开关（dispatch 输入 > 仓库变量 > 默认值）----
   ENABLE_EASYTIER: ${{ github.event.inputs.enable_easytier || vars.ENABLE_EASYTIER || 'true' }}
   ENABLE_HONK: ${{ github.event.inputs.enable_honk || vars.ENABLE_HONK || 'true' }}
+  ENABLE_SINGBOX: ${{ github.event.inputs.enable_singbox || vars.ENABLE_SINGBOX || 'true' }}
+  ENABLE_MEOW: ${{ github.event.inputs.enable_meow || vars.ENABLE_MEOW || 'true' }}
 
   # ---- 包列表 ----
-  # LuCI 框架 + 模块 + 主题 + web 服务；透明代理要 nft-socket / nft-tproxy；TUN 要 kmod-tun
-  PKGS: luci luci-base luci-mod-network luci-mod-system luci-mod-status luci-theme-bootstrap uhttpd uhttpd-mod-ubus rpcd rpcd-mod-luci rpcd-mod-file rpcd-mod-rrdns luci-compat luci-lua-runtime luci-lib-base luci-lib-ip luci-lib-jsonc luci-lib-nixio libubus-lua libuci-lua luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn bash ca-bundle curl firewall4 ip-full kmod-tun kmod-mtd-rw kmod-nft-socket kmod-nft-tproxy kmod-nft-nat kmod-nft-fib kmod-inet-diag kmod-fs-f2fs mkf2fs
+  # LuCI 框架 + 模块 + 主题 + web 服务；透明代理要 nft-socket / nft-tproxy；TUN 要 kmod-tun / kmod-dummy
+  PKGS: luci luci-base luci-mod-network luci-mod-system luci-mod-status luci-theme-bootstrap uhttpd uhttpd-mod-ubus rpcd rpcd-mod-luci rpcd-mod-file rpcd-mod-rrdns luci-compat luci-lua-runtime luci-lib-base luci-lib-ip luci-lib-jsonc luci-lib-nixio libubus-lua libuci-lua luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn bash ca-bundle curl firewall4 ip-full kmod-tun kmod-dummy kmod-mtd-rw kmod-nft-socket kmod-nft-tproxy kmod-nft-nat kmod-nft-fib kmod-inet-diag kmod-fs-f2fs mkf2fs
 
 jobs:
   build:
@@ -381,6 +395,130 @@ jobs:
           echo "EASYTIER_TAG=$TAG" >> "$GITHUB_ENV"
 
       # =====================================================================
+      #  sing-box + momo（momo feed 带旧版 sing-box，随后用上游最新二进制替换）
+      # =====================================================================
+      - name: '[sing-box] 接入 momo feed 并替换上游 sing-box 二进制'
+        if: env.ENABLE_SINGBOX == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$IB_DIR"
+
+          # momo 的 apk 源：https://momomomo.pages.dev/<branch>/<arch>/momo
+          # 本流程固定走官方 snapshot，因此分支取 SNAPSHOT
+          FEED_ROOT="https://momomomo.pages.dev"
+          MOMO_FEED="$FEED_ROOT/SNAPSHOT/$PKG_ARCH/momo"
+          curl -fsI --retry 2 "$MOMO_FEED/packages.adb" > /dev/null \
+            || { echo "ERROR: momo 没有 $PKG_ARCH 的 SNAPSHOT feed"; exit 1; }
+
+          curl -fsSL --retry 3 -o momo-public-key.pem "$FEED_ROOT/public-key.pem"
+          mkdir -p keys "$GITHUB_WORKSPACE/files/etc/apk/keys" \
+            "$GITHUB_WORKSPACE/files/etc/apk/repositories.d"
+          cp -f momo-public-key.pem keys/momo.pem
+          cp -f momo-public-key.pem "$GITHUB_WORKSPACE/files/etc/apk/keys/momo.pem"
+
+          # @momo 前缀做仓库钉住，避免从别的 feed 取到同名包
+          grep -qF "@momo $MOMO_FEED/packages.adb" repositories \
+            || echo "@momo $MOMO_FEED/packages.adb" >> repositories
+          echo "@momo $MOMO_FEED/packages.adb" \
+            > "$GITHUB_WORKSPACE/files/etc/apk/repositories.d/momo.list"
+
+          MOMO_VERSION=$(curl -fsSL --retry 3 "$MOMO_FEED/index.json" | jq -r '.packages.momo // empty')
+          echo "MOMO_VERSION=${MOMO_VERSION:-unknown}" >> "$GITHUB_ENV"
+          echo "SINGBOX_PKGS=momo@momo luci-app-momo@momo luci-i18n-momo-zh-cn@momo" >> "$GITHUB_ENV"
+
+          # ---- 上游最新 sing-box（必须是 a53 版本）----
+          # momo 只声明 +sing-box，实际装到的是官方 feed 里的旧版，这里替换掉。
+          # 注意：上游只提供 linux-arm64-musl.tar.gz 这种通用 arm64 压缩包，
+          # 真正针对 a53 的产物是 OpenWrt 包（.ipk / .apk）。.ipk 就是 ar + tar.*，
+          # 用 ar/binutils 解开即可拿到 usr/bin/sing-box，无需 apk-tools。
+          SB_TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                     https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name')
+          [ -n "$SB_TAG" ] && [ "$SB_TAG" != "null" ] || { echo "ERROR: 取 sing-box 版本失败"; exit 1; }
+          SB_VER="${SB_TAG#v}"
+          SB_PKG="sing-box_${SB_VER}_openwrt_${PKG_ARCH}.ipk"
+          echo "sing-box = $SB_TAG ($SB_PKG)"
+
+          rm -rf pkgs/sb pkgs/sb.ipk
+          mkdir -p pkgs/sb
+          curl -fL --retry 3 --retry-delay 5 -o pkgs/sb.ipk \
+            "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_PKG}" \
+            || { echo "ERROR: 下载 ${SB_PKG} 失败，该版本可能没有 ${PKG_ARCH} 的 ipk"; exit 1; }
+
+          ( cd pkgs/sb && ar x ../sb.ipk )
+          DATA=$(ls pkgs/sb/data.tar.* 2>/dev/null | head -1 || true)
+          [ -n "$DATA" ] || { echo "ERROR: ipk 里没有 data.tar.*"; ls -l pkgs/sb; exit 1; }
+          case "$DATA" in
+            *.xz) tar -xJf "$DATA" -C pkgs/sb ;;
+            *.gz) tar -xzf "$DATA" -C pkgs/sb ;;
+            *)    echo "ERROR: 不支持的 data 压缩格式: $DATA"; exit 1 ;;
+          esac
+          [ -f pkgs/sb/usr/bin/sing-box ] || { echo "ERROR: ipk 里没有 usr/bin/sing-box"; exit 1; }
+
+          # FILES overlay 在 apk 安装之后落盘，因此能覆盖 momo 依赖装进来的旧二进制
+          mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
+          install -m 0755 pkgs/sb/usr/bin/sing-box "$GITHUB_WORKSPACE/files/usr/bin/sing-box"
+
+          SB_SHA=$(sha256sum pkgs/sb/usr/bin/sing-box | cut -d' ' -f1)
+          {
+            echo "SINGBOX_TAG=$SB_TAG"
+            echo "SINGBOX_SHA=$SB_SHA"
+          } >> "$GITHUB_ENV"
+
+      # =====================================================================
+      #  meow + luci-app-meow（上游 apk 未签名，放进 IB 本地 packages/ 目录）
+      # =====================================================================
+      - name: '[meow] 下载 a53 apk 并注入本地包目录'
+        if: env.ENABLE_MEOW == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd "$IB_DIR"
+          mkdir -p packages pkgs
+
+          RELEASE=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+                      https://api.github.com/repos/meow-rs/meow-rs/releases/latest)
+          MEOW_TAG=$(printf '%s' "$RELEASE" | jq -r '.tag_name')
+          [ -n "$MEOW_TAG" ] && [ "$MEOW_TAG" != "null" ] || { echo "ERROR: 取 meow 版本失败"; exit 1; }
+          echo "meow = $MEOW_TAG"
+
+          ASSETS=$(printf '%s' "$RELEASE" | jq -r '.assets[].name')
+          # 各 aarch64 包共用同一个静态 musl 二进制，只有 Architecture 标签不同
+          MEOW_APK=$(printf '%s\n' "$ASSETS" | grep -E "^meow_[^_]+_${PKG_ARCH}\.apk$" | head -1 || true)
+          LUCI_APK=$(printf '%s\n' "$ASSETS" | grep -E '^luci-app-meow_[^_]+_all\.apk$' | head -1 || true)
+          if [ -z "$MEOW_APK" ] || [ -z "$LUCI_APK" ]; then
+            echo "ERROR: release 里缺 ${PKG_ARCH} / all 的 apk"
+            printf '%s\n' "$ASSETS" | grep -i '\.apk$' | sed 's/^/  可用: /' || true
+            exit 1
+          fi
+          echo "MEOW_APK=$MEOW_APK"
+          echo "LUCI_APK=$LUCI_APK"
+
+          for f in "$MEOW_APK" "$LUCI_APK"; do
+            curl -fL --retry 3 --retry-delay 5 -o "pkgs/$f" \
+              "https://github.com/meow-rs/meow-rs/releases/download/${MEOW_TAG}/$f"
+          done
+
+          # IB 的本地包目录要求 <name>-<version>.apk（release 用的是 _ 分隔）
+          MEOW_VER=$(printf '%s' "$MEOW_APK" | cut -d_ -f2)
+          LUCI_VER=$(printf '%s' "$LUCI_APK" | cut -d_ -f2)
+          cp -f "pkgs/$MEOW_APK" "packages/meow-${MEOW_VER}.apk"
+          cp -f "pkgs/$LUCI_APK" "packages/luci-app-meow-${LUCI_VER}.apk"
+
+          # 上游 apk 未签名，本地包必须放宽校验（honk 步骤可能已经改过）
+          if ! grep -q 'add --allow-untrusted --arch' Makefile; then
+            sed -i 's|[$](APK) add --arch|$(APK) add --allow-untrusted --arch|' Makefile
+          fi
+
+          {
+            echo "MEOW_TAG=$MEOW_TAG"
+            echo "MEOW_VER=$MEOW_VER"
+            echo "MEOW_PKGS=meow luci-app-meow"
+          } >> "$GITHUB_ENV"
+
+      # =====================================================================
       #  构建
       # =====================================================================
       - name: '[build] make image'
@@ -392,6 +530,12 @@ jobs:
           PACKAGES="$(printf '%s %s' "$PKGS" "${EXTRA_PKGS:-}")"
           if [ "${ENABLE_HONK:-false}" = "true" ]; then
             PACKAGES="$PACKAGES $HONK_PKGS"
+          fi
+          if [ "${ENABLE_SINGBOX:-false}" = "true" ]; then
+            PACKAGES="$PACKAGES $SINGBOX_PKGS"
+          fi
+          if [ "${ENABLE_MEOW:-false}" = "true" ]; then
+            PACKAGES="$PACKAGES $MEOW_PKGS"
           fi
           echo "PACKAGES=$PACKAGES"
 
@@ -496,6 +640,56 @@ jobs:
             fi
           fi
 
+          # ---- sing-box + momo（可选）----
+          if [ "${ENABLE_SINGBOX:-false}" = "true" ]; then
+            for F in /usr/bin/sing-box /etc/init.d/momo /etc/config/momo \
+                     /etc/momo/scripts/include.sh /etc/momo/firewall/geoip_cn.nft \
+                     /usr/share/luci/menu.d/luci-app-momo.json; do need "$F"; done
+            SB_SHA_BUILT=$(sha256sum "$T/usr/bin/sing-box" | cut -d' ' -f1)
+            if [ -n "${SINGBOX_SHA:-}" ] && [ "$SB_SHA_BUILT" = "$SINGBOX_SHA" ]; then
+              echo "  OK   sing-box ${SINGBOX_TAG} 已覆盖官方 feed 的旧版本"
+            else
+              echo "  MISS /usr/bin/sing-box 不是上游 ${SINGBOX_TAG:-?}（feed 旧版没被替换）"; fail=1
+            fi
+            MOMO_VERSION_BUILT=$(awk '$0 == "P:momo" {p=1; next} p && /^V:/ {sub(/^V:/,""); print; exit}' \
+              "$T/lib/apk/db/installed")
+            echo "MOMO_VERSION=${MOMO_VERSION_BUILT:-${MOMO_VERSION:-unknown}}" >> "$GITHUB_ENV"
+            echo "  OK   momo ${MOMO_VERSION_BUILT:-unknown}"
+            # 默认只装不启动，避免刷完直接断网
+            if grep -q "enabled" "$T/etc/config/momo" \
+              && ! grep -Eq "option +'?enabled'? +'1'" "$T/etc/config/momo"; then
+              echo "  OK   momo 默认未启用"
+            else
+              echo "  WARN momo 默认启用状态不是 0，请确认"
+            fi
+          else
+            if [ -e "$T/usr/bin/sing-box" ] && [ -e "$T/etc/init.d/momo" ]; then
+              echo "  MISS 没开 ENABLE_SINGBOX，rootfs 里却有 momo"; fail=1
+            fi
+          fi
+
+          # ---- meow + luci-app-meow（可选）----
+          if [ "${ENABLE_MEOW:-false}" = "true" ]; then
+            for F in /usr/bin/meow /etc/init.d/meow /etc/config/meow \
+                     /etc/meow/config.yaml /usr/share/meow/gateway.sh \
+                     /usr/share/luci/menu.d/luci-app-meow.json; do need "$F"; done
+            if file -b "$T/usr/bin/meow" 2>/dev/null | grep -q aarch64 \
+              && ! file -b "$T/usr/bin/meow" | grep -qi 'ld-linux'; then
+              echo "  OK   meow aarch64/musl 静态"
+            else
+              echo "  MISS meow 不是 aarch64/musl"; fail=1
+            fi
+            if ! grep -Eq "option +'?enabled'? +'1'" "$T/etc/config/meow"; then
+              echo "  OK   meow 默认未启用"
+            else
+              echo "  WARN meow 默认已启用，请确认"
+            fi
+          else
+            if [ -e "$T/usr/bin/meow" ]; then
+              echo "  MISS 没开 ENABLE_MEOW，rootfs 里却有 meow"; fail=1
+            fi
+          fi
+
           # ---- LuCI / 内核模块 ----
           RPCD=""
           for C in /sbin/rpcd /usr/sbin/rpcd; do
@@ -547,6 +741,8 @@ jobs:
             echo "lan ip  : ${LAN_IP}"
             echo "easytier: ${EASYTIER_TAG:-disabled}"
             echo "honk    : ${HONK_VERSION:-disabled} (BTF ${HONK_BTF_SOURCE:-n/a})"
+            echo "sing-box: ${SINGBOX_TAG:-disabled} + momo ${MOMO_VERSION:-n/a}"
+            echo "meow    : ${MEOW_TAG:-disabled}"
             echo "build   : $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
             echo "packages: ${PKGS_FINAL}"
           } > "$OUT/build-info.txt"
@@ -557,7 +753,7 @@ jobs:
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ env.RELEASE_TAG }}
-          name: JDCloud Taiyi RE-CS-07 (honk + easytier)
+          name: JDCloud Taiyi RE-CS-07 (honk + easytier + momo + meow)
           artifacts: out/*
           allowUpdates: true
           removeArtifacts: true
@@ -568,8 +764,18 @@ jobs:
 
             **预装**
             - honk `${{ env.HONK_VERSION }}` + luci-app-honk + doona + 中文（含匹配内核的 BTF）
+            - sing-box `${{ env.SINGBOX_TAG }}`（上游 openwrt_aarch64_cortex-a53 包，已替换 momo 依赖的旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
+            - meow `${{ env.MEOW_TAG }}`（aarch64_cortex-a53）+ luci-app-meow
             - EasyTier `${{ env.EASYTIER_TAG }}` noweb（中文）
-            - kmod：tun / mtd-rw / nft-tproxy / nft-socket / nft-nat / nft-fib / inet-diag / fs-f2fs
+            - kmod：tun / dummy / mtd-rw / nft-tproxy / nft-socket / nft-nat / nft-fib / inet-diag / fs-f2fs
+
+            **sing-box + momo**：`http://${{ env.LAN_IP }}` → 服务 → Momo，默认仅安装、不启动
+            - 三个插件（honk / momo / meow）都默认不启动，请只启用其中一个，避免抢同一批端口与 nft 表
+            - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像已用上游 `${{ env.SINGBOX_TAG }}` 覆盖 `/usr/bin/sing-box`
+
+            **meow**：`http://${{ env.LAN_IP }}` → 服务 → meow，默认仅安装、不启动
+            - 面板默认 `:9090`（首次安装随机生成 API secret），配置在 `/etc/meow/config.yaml`
+            - 透明代理需在内核具备 `kmod-nft-tproxy` / `kmod-nft-socket`（已内置）
 
             **honk**：`http://${{ env.LAN_IP }}` → 服务 → honk，默认仅安装、不启动，初始路由全部直连
             - 先添加节点/订阅和路由，再在 LuCI 启动及设置开机启动
