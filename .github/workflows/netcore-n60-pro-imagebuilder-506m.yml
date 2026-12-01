@@ -12,7 +12,7 @@ name: netcore-n60pro-imagebuilder-506m
 #    ENABLE_MEOW=true       meow (a53 apk) + luci-app-meow（默认安装，服务默认不启动）
 #
 #  honk 走 daeuniverse 签名 feed；用同批官方 snapshot SDK 生成精确匹配内核的 vmlinux-btf
-#  momo 走 momomomo.pages.dev 签名 feed，并用 SagerNet/sing-box 的 openwrt_aarch64_cortex-a53 包替换 /usr/bin/sing-box
+#  momo 走 momomomo.pages.dev 签名 feed；sing-box 用上游 linux-arm64-musl.tar.gz 解压后覆盖 /usr/bin/sing-box
 #  meow 走 meow-rs/meow-rs 最新 release 的 aarch64_cortex-a53.apk 与 luci-app-meow_all.apk
 #  EasyTier 取上游 latest，无需指定版本
 #
@@ -422,39 +422,42 @@ jobs:
           echo "MOMO_VERSION=${MOMO_VERSION:-unknown}" >> "$GITHUB_ENV"
           echo "SINGBOX_PKGS=momo@momo luci-app-momo@momo luci-i18n-momo-zh-cn@momo" >> "$GITHUB_ENV"
 
-          # ---- 上游最新 sing-box（必须是 a53 版本）----
-          # momo 只声明 +sing-box，实际装到的是官方 feed 里的旧版，这里替换掉。
-          # 注意：上游只提供 linux-arm64-musl.tar.gz 这种通用 arm64 压缩包，
-          # 真正针对 a53 的产物是 OpenWrt 包（.ipk / .apk）。.ipk 就是 ar + tar.*，
-          # 用 ar/binutils 解开即可拿到 usr/bin/sing-box，无需 apk-tools。
+          # ---- 上游最新 sing-box ----
+          # momo 只声明 +sing-box，feed 里装的是旧版；这里下载上游的
+          # linux-arm64-musl 压缩包（Go 静态二进制，Cortex-A53 上可直接跑），
+          # 解压后覆盖 /usr/bin/sing-box。
           SB_TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
                      https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name')
           [ -n "$SB_TAG" ] && [ "$SB_TAG" != "null" ] || { echo "ERROR: 取 sing-box 版本失败"; exit 1; }
           SB_VER="${SB_TAG#v}"
-          SB_PKG="sing-box_${SB_VER}_openwrt_${PKG_ARCH}.ipk"
-          echo "sing-box = $SB_TAG ($SB_PKG)"
+          SB_TARBALL="sing-box-${SB_VER}-linux-arm64-musl.tar.gz"
+          echo "sing-box = $SB_TAG ($SB_TARBALL)"
 
-          rm -rf pkgs/sb pkgs/sb.ipk
+          rm -rf pkgs/sb
           mkdir -p pkgs/sb
-          curl -fL --retry 3 --retry-delay 5 -o pkgs/sb.ipk \
-            "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_PKG}" \
-            || { echo "ERROR: 下载 ${SB_PKG} 失败，该版本可能没有 ${PKG_ARCH} 的 ipk"; exit 1; }
+          curl -fL --retry 3 --retry-delay 5 -o "pkgs/$SB_TARBALL" \
+            "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_TARBALL}" \
+            || { echo "ERROR: 下载 ${SB_TARBALL} 失败"; exit 1; }
 
-          ( cd pkgs/sb && ar x ../sb.ipk )
-          DATA=$(ls pkgs/sb/data.tar.* 2>/dev/null | head -1 || true)
-          [ -n "$DATA" ] || { echo "ERROR: ipk 里没有 data.tar.*"; ls -l pkgs/sb; exit 1; }
-          case "$DATA" in
-            *.xz) tar -xJf "$DATA" -C pkgs/sb ;;
-            *.gz) tar -xzf "$DATA" -C pkgs/sb ;;
-            *)    echo "ERROR: 不支持的 data 压缩格式: $DATA"; exit 1 ;;
-          esac
-          [ -f pkgs/sb/usr/bin/sing-box ] || { echo "ERROR: ipk 里没有 usr/bin/sing-box"; exit 1; }
+          tar -xzf "pkgs/$SB_TARBALL" -C pkgs/sb --strip-components=1
+          [ -f pkgs/sb/sing-box ] || { echo "ERROR: 压缩包里没有 sing-box"; ls -l pkgs/sb; exit 1; }
 
           # FILES overlay 在 apk 安装之后落盘，因此能覆盖 momo 依赖装进来的旧二进制
           mkdir -p "$GITHUB_WORKSPACE/files/usr/bin"
-          install -m 0755 pkgs/sb/usr/bin/sing-box "$GITHUB_WORKSPACE/files/usr/bin/sing-box"
+          install -m 0755 pkgs/sb/sing-box "$GITHUB_WORKSPACE/files/usr/bin/sing-box"
 
-          SB_SHA=$(sha256sum pkgs/sb/usr/bin/sing-box | cut -d' ' -f1)
+          # sing-box 包（momo 的依赖）默认 enabled='1'，其自带 config.json 会在 ::8080
+          # 开一个无鉴权的 shadowsocks 服务端；这里强制默认不启动。
+          mkdir -p "$GITHUB_WORKSPACE/files/etc/config"
+          printf '%s\n' \
+            "config sing-box 'main'" \
+            "  option enabled '0'" \
+            "  option conffile '/etc/sing-box/config.json'" \
+            "  option workdir '/usr/share/sing-box'" \
+            "  option log_stderr '1'" \
+            > "$GITHUB_WORKSPACE/files/etc/config/sing-box"
+
+          SB_SHA=$(sha256sum pkgs/sb/sing-box | cut -d' ' -f1)
           {
             echo "SINGBOX_TAG=$SB_TAG"
             echo "SINGBOX_SHA=$SB_SHA"
@@ -706,14 +709,21 @@ jobs:
 
           # ---- sing-box + momo（可选）----
           if [ "${ENABLE_SINGBOX:-false}" = "true" ]; then
-            for F in /usr/bin/sing-box /etc/init.d/momo /etc/config/momo \
+            for F in /usr/bin/sing-box /etc/init.d/sing-box /etc/config/sing-box \
+                     /etc/init.d/momo /etc/config/momo \
                      /etc/momo/scripts/include.sh /etc/momo/firewall/geoip_cn.nft \
                      /usr/share/luci/menu.d/luci-app-momo.json; do need "$F"; done
             SB_SHA_BUILT=$(sha256sum "$TARGET/usr/bin/sing-box" | cut -d' ' -f1)
             if [ -n "${SINGBOX_SHA:-}" ] && [ "$SB_SHA_BUILT" = "$SINGBOX_SHA" ]; then
-              echo "  OK  sing-box ${SINGBOX_TAG} 已覆盖官方 feed 的旧版本"
+              echo "  OK  sing-box ${SINGBOX_TAG} 已覆盖 feed 旧版二进制"
             else
-              echo "ERROR: /usr/bin/sing-box 不是上游 ${SINGBOX_TAG:-?}（feed 旧版没被替换）"; exit 1
+              echo "ERROR: /usr/bin/sing-box 不是上游 ${SINGBOX_TAG:-?} 的二进制"; exit 1
+            fi
+            # 官方默认配置会在 :: 上开 shadowsocks 服务端，必须保持默认不启动
+            if ! grep -Eq "option +'?enabled'? +'1'" "$TARGET/etc/config/sing-box"; then
+              echo "  OK  sing-box 自带服务默认未启用"
+            else
+              echo "ERROR: sing-box 自带服务默认启用（会在 8080 开公开代理）"; exit 1
             fi
             MOMO_VERSION_BUILT=$(awk '$0 == "P:momo" {p=1; next} p && /^V:/ {sub(/^V:/,""); print; exit}' "$APKDB")
             echo "MOMO_VERSION=${MOMO_VERSION_BUILT:-${MOMO_VERSION:-unknown}}" >> "$GITHUB_ENV"
@@ -813,7 +823,7 @@ jobs:
 
             **预装**
             - honk `${{ env.HONK_VERSION }}` + luci-app-honk + doona + 中文（含匹配内核的 BTF）
-            - sing-box `${{ env.SINGBOX_TAG }}`（上游 openwrt_aarch64_cortex-a53 包，已替换 momo 依赖的旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
+            - sing-box `${{ env.SINGBOX_TAG }}`（上游 linux-arm64-musl 静态二进制，已覆盖 momo 依赖的 feed 旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
             - meow `${{ env.MEOW_TAG }}`（aarch64_cortex-a53）+ luci-app-meow
             - EasyTier `${{ env.EASYTIER_TAG }}` noweb（中文）
             - UPnP / PPPoE / IPv6 默认开启
@@ -821,7 +831,8 @@ jobs:
 
             **sing-box + momo**：`http://${{ env.LAN_IP }}` → 服务 → Momo，默认仅安装、不启动
             - 三个插件（honk / momo / meow）都默认不启动，请只启用其中一个，避免抢同一批端口与 nft 表
-            - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像已用上游 `${{ env.SINGBOX_TAG }}` 覆盖 `/usr/bin/sing-box`
+            - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像在安装后用上游 `${{ env.SINGBOX_TAG }}` 的 `linux-arm64-musl` 静态二进制覆盖了 `/usr/bin/sing-box`（apk 记录的版本号仍是 feed 的，`apk upgrade sing-box` 会把它换回去，注意别随手升级）
+            - sing-box 自带的 `/etc/init.d/sing-box` 已设为默认不启动（其官方默认配置会在 `::8080` 开一个公开 shadowsocks 服务端，务必不要随手开启）
 
             **meow**：`http://${{ env.LAN_IP }}` → 服务 → meow，默认仅安装、不启动
             - 面板默认 `:9090`（首次安装随机生成 API secret），配置在 `/etc/meow/config.yaml`
