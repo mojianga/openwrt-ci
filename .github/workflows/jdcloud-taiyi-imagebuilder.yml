@@ -7,11 +7,11 @@ name: jdcloud-taiyi-imagebuilder
 #  预装软件（开关优先级：dispatch 输入 > 仓库变量 > 默认值）
 #    ENABLE_EASYTIER=true   EasyTier（noweb）+ luci-app-easytier + 中文
 #    ENABLE_HONK=true       honk + luci-app-honk + doona + 中文（默认安装，服务默认不启动）
-#    ENABLE_SINGBOX=true    momo + luci-app-momo + 中文 + 上游最新 sing-box 二进制替换
+#    ENABLE_SINGBOX=true    momo + luci-app-momo + 中文 + sing-box-extended 内核替换
 #    ENABLE_MEOW=true       meow (a53 apk) + luci-app-meow（默认安装，服务默认不启动）
 #
 #  honk 走 daeuniverse 签名 feed；用同批官方 snapshot SDK 生成精确匹配内核的 vmlinux-btf
-#  momo 走 momomomo.pages.dev 签名 feed；sing-box 用上游 linux-arm64-musl.tar.gz 解压后覆盖 /usr/bin/sing-box
+#  momo 走 momomomo.pages.dev 签名 feed；sing-box 内核换成 shtorm-7/sing-box-extended 的 linux-arm64-musl
 #  meow 走 meow-rs/meow-rs 最新 release 的 aarch64_cortex-a53.apk 与 luci-app-meow_all.apk
 #  EasyTier 取上游 latest，无需指定版本
 #
@@ -395,9 +395,9 @@ jobs:
           echo "EASYTIER_TAG=$TAG" >> "$GITHUB_ENV"
 
       # =====================================================================
-      #  sing-box + momo（momo feed 带旧版 sing-box，随后用上游最新二进制替换）
+      #  sing-box + momo（momo feed 带官方上游旧版 sing-box，随后换成 extended 内核）
       # =====================================================================
-      - name: '[sing-box] 接入 momo feed 并替换上游 sing-box 二进制'
+      - name: '[sing-box] 接入 momo feed 并替换为 sing-box-extended 内核'
         if: env.ENABLE_SINGBOX == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -428,21 +428,21 @@ jobs:
           echo "MOMO_VERSION=${MOMO_VERSION:-unknown}" >> "$GITHUB_ENV"
           echo "SINGBOX_PKGS=momo@momo luci-app-momo@momo luci-i18n-momo-zh-cn@momo" >> "$GITHUB_ENV"
 
-          # ---- 上游最新 sing-box ----
-          # momo 只声明 +sing-box，feed 里装的是旧版；这里下载上游的
-          # linux-arm64-musl 压缩包（Go 静态二进制，Cortex-A53 上可直接跑），
-          # 解压后覆盖 /usr/bin/sing-box。
+          # ---- sing-box-extended 内核 ----
+          # momo 只声明 +sing-box，feed 里装的是官方上游旧版；这里换成
+          # shtorm-7/sing-box-extended 的 linux-arm64-musl 压缩包
+          # （Go 静态二进制，Cortex-A53 上可直接跑），解压后覆盖 /usr/bin/sing-box。
           SB_TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                     https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name')
-          [ -n "$SB_TAG" ] && [ "$SB_TAG" != "null" ] || { echo "ERROR: 取 sing-box 版本失败"; exit 1; }
+                     https://api.github.com/repos/shtorm-7/sing-box-extended/releases/latest | jq -r '.tag_name')
+          [ -n "$SB_TAG" ] && [ "$SB_TAG" != "null" ] || { echo "ERROR: 取 sing-box-extended 版本失败"; exit 1; }
           SB_VER="${SB_TAG#v}"
           SB_TARBALL="sing-box-${SB_VER}-linux-arm64-musl.tar.gz"
-          echo "sing-box = $SB_TAG ($SB_TARBALL)"
+          echo "sing-box-extended = $SB_TAG ($SB_TARBALL)"
 
           rm -rf pkgs/sb
           mkdir -p pkgs/sb
           curl -fL --retry 3 --retry-delay 5 -o "pkgs/$SB_TARBALL" \
-            "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_TARBALL}" \
+            "https://github.com/shtorm-7/sing-box-extended/releases/download/${SB_TAG}/${SB_TARBALL}" \
             || { echo "ERROR: 下载 ${SB_TARBALL} 失败"; exit 1; }
 
           tar -xzf "pkgs/$SB_TARBALL" -C pkgs/sb --strip-components=1
@@ -774,14 +774,14 @@ jobs:
 
             **预装**
             - honk `${{ env.HONK_VERSION }}` + luci-app-honk + doona + 中文（含匹配内核的 BTF）
-            - sing-box `${{ env.SINGBOX_TAG }}`（上游 linux-arm64-musl 静态二进制，已覆盖 momo 依赖的 feed 旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
+            - sing-box-extended `${{ env.SINGBOX_TAG }}`（linux-arm64-musl 静态内核，已覆盖 momo 依赖的官方 feed 旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
             - meow `${{ env.MEOW_TAG }}`（aarch64_cortex-a53）+ luci-app-meow
             - EasyTier `${{ env.EASYTIER_TAG }}` noweb（中文）
             - kmod：tun / dummy / mtd-rw / nft-tproxy / nft-socket / nft-nat / nft-fib / inet-diag / fs-f2fs
 
             **sing-box + momo**：`http://${{ env.LAN_IP }}` → 服务 → Momo，默认仅安装、不启动
             - 三个插件（honk / momo / meow）都默认不启动，请只启用其中一个，避免抢同一批端口与 nft 表
-            - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像在安装后用上游 `${{ env.SINGBOX_TAG }}` 的 `linux-arm64-musl` 静态二进制覆盖了 `/usr/bin/sing-box`（apk 记录的版本号仍是 feed 的，`apk upgrade sing-box` 会把它换回去，注意别随手升级）
+            - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像在安装后用 shtorm-7/sing-box-extended `${{ env.SINGBOX_TAG }}` 的 `linux-arm64-musl` 静态内核覆盖了 `/usr/bin/sing-box`（apk 记录的版本号仍是 feed 的，`apk upgrade sing-box` 会把它换回去，注意别随手升级）
             - sing-box 自带的 `/etc/init.d/sing-box` 已设为默认不启动（其官方默认配置会在 `::8080` 开一个公开 shadowsocks 服务端，务必不要随手开启）
 
             **meow**：`http://${{ env.LAN_IP }}` → 服务 → meow，默认仅安装、不启动
