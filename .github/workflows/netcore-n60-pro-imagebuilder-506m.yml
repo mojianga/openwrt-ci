@@ -7,16 +7,12 @@ name: netcore-n60pro-imagebuilder-506m
 #
 #  预装软件（开关优先级：dispatch 输入 > 仓库变量 > 默认值）
 #    ENABLE_EASYTIER=true   EasyTier（noweb）+ luci-app-easytier + 中文
-#    ENABLE_HONK=true       honk + luci-app-honk + doona + 中文（默认安装，服务默认不启动）
 #    ENABLE_SINGBOX=true    momo + luci-app-momo + 中文 + 官方 sing-box 内核替换
 #    ENABLE_MEOW=true       meow (a53 apk) + luci-app-meow（默认安装，服务默认不启动）
-#  （ttyd + luci-app-ttyd + 中文 无开关，默认安装；服务随系统启动）
 #
-#  honk 走 daeuniverse 签名 feed；用同批官方 snapshot SDK 生成精确匹配内核的 vmlinux-btf
 #  momo 走 momomomo.pages.dev 签名 feed；sing-box 内核换成 SagerNet/sing-box 官方 release 的 linux-arm64-musl
 #  meow 走 meow-rs/meow-rs 最新 release 的 aarch64_cortex-a53.apk 与 luci-app-meow_all.apk
 #  EasyTier 取上游 latest，无需指定版本
-#  ttyd 取官方 snapshot packages feed；默认仅监听 LAN（@lan），网页终端经 /bin/login 登录
 #
 #  分区：只做 506.5MiB 一种 —— 改 build_dir 里 dtb 的 ubi 分区后重打 FIT
 #  刷机：506M -> 506M 直接 sysupgrade；128M 原厂跨过来必须先刷目标分区表的 recovery
@@ -31,10 +27,6 @@ on:
         default: '192.168.12.1'
       enable_easytier:
         description: 'EasyTier；留空=仓库变量 ENABLE_EASYTIER 或默认 true'
-        required: false
-        default: ''
-      enable_honk:
-        description: 'honk + LuCI + doona；留空=仓库变量 ENABLE_HONK 或默认 true'
         required: false
         default: ''
       enable_singbox:
@@ -75,7 +67,6 @@ env:
 
   # ---- 软件开关（dispatch 输入 > 仓库变量 > 默认值）----
   ENABLE_EASYTIER: ${{ github.event.inputs.enable_easytier || vars.ENABLE_EASYTIER || 'true' }}
-  ENABLE_HONK: ${{ github.event.inputs.enable_honk || vars.ENABLE_HONK || 'true' }}
   ENABLE_SINGBOX: ${{ github.event.inputs.enable_singbox || vars.ENABLE_SINGBOX || 'true' }}
   ENABLE_MEOW: ${{ github.event.inputs.enable_meow || vars.ENABLE_MEOW || 'true' }}
 
@@ -87,8 +78,6 @@ env:
   PKGS_BASE: luci luci-base luci-mod-network luci-mod-system luci-mod-status luci-theme-bootstrap uhttpd uhttpd-mod-ubus rpcd rpcd-mod-luci rpcd-mod-file rpcd-mod-rrdns luci-compat luci-lua-runtime luci-lib-base luci-lib-ip luci-lib-jsonc luci-lib-nixio libubus-lua libuci-lua luci-i18n-base-zh-cn bash ca-bundle curl firewall4 ip-full kmod-tun kmod-dummy kmod-mtd-rw kmod-nft-tproxy kmod-nft-socket kmod-nft-nat kmod-nft-fib kmod-inet-diag kmod-netlink-diag miniupnpd-nftables luci-app-upnp luci-i18n-upnp-zh-cn
   PKGS_PPPOE: ppp ppp-mod-pppoe kmod-ppp kmod-pppoe kmod-pppox luci-proto-ppp
   PKGS_IPV6: odhcp6c odhcpd-ipv6only luci-proto-ipv6
-  # ttyd：LuCI 内网页终端（ttyd + luci-app-ttyd + 中文）；默认监听 LAN，经 /bin/login 登录
-  PKGS_TTYD: ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn
 
 jobs:
   build:
@@ -115,7 +104,7 @@ jobs:
           sudo -E apt-get -y install --no-install-recommends \
             zstd xz-utils unzip jq device-tree-compiler u-boot-tools squashfs-tools \
             python3 curl git make gcc libc6-dev binutils file \
-            dwarves build-essential bzip2 perl rsync gawk
+            build-essential bzip2 perl rsync gawk
 
       - name: '[setup] 下载 ImageBuilder'
         run: |
@@ -168,182 +157,6 @@ jobs:
 
           chmod 0755 files/etc/uci-defaults/*
           echo "LAN IP = $LAN_IP"
-
-      # =====================================================================
-      #  honk（签名 feed + LuCI + doona；snapshot 自构建匹配内核的 BTF）
-      # =====================================================================
-      - name: '[honk] 接入签名 feed 并准备内核 BTF'
-        if: env.ENABLE_HONK == 'true'
-        run: |
-          set -euo pipefail
-          cd "$IB_DIR"
-
-          FEED_ROOT="https://openwrt.daeuniverse.org/25.12"
-          PKG_FEED="$FEED_ROOT/packages/$PKG_ARCH"
-          curl -fsI --retry 2 "$PKG_FEED/packages.adb" > /dev/null \
-            || { echo "ERROR: daeuniverse 没有 $PKG_ARCH 的 honk feed"; exit 1; }
-
-          curl -fsSL --retry 3 -o daeuniverse-public-key.pem \
-            https://openwrt.daeuniverse.org/public-key.pem
-          mkdir -p keys "$GITHUB_WORKSPACE/files/etc/apk/keys" \
-            "$GITHUB_WORKSPACE/files/etc/apk/repositories.d"
-          cp -f daeuniverse-public-key.pem keys/daeuniverse.pem
-          cp -f daeuniverse-public-key.pem "$GITHUB_WORKSPACE/files/etc/apk/keys/daeuniverse.pem"
-
-          # @daeuniverse 防止依赖解析时误选其他 feed 的同名包
-          grep -qF "@daeuniverse $PKG_FEED/packages.adb" repositories \
-            || echo "@daeuniverse $PKG_FEED/packages.adb" >> repositories
-          echo "@daeuniverse $PKG_FEED/packages.adb" \
-            > "$GITHUB_WORKSPACE/files/etc/apk/repositories.d/daeuniverse.list"
-
-          HONK_PKGS="honk@daeuniverse luci-app-honk@daeuniverse luci-i18n-daeuniverse-zh-cn@daeuniverse vmlinux-btf"
-          echo "HONK_PKGS=$HONK_PKGS" >> "$GITHUB_ENV"
-
-          # 官方流程：SDK 内核头文件 + shadow BTF stubs + pahole，不编译整个内核
-            TARGET_BASE="$IB_BASE_URL/targets/$TARGET_PATH"
-            KERNEL_VERSION=$(curl -fsSL --retry 3 "$TARGET_BASE/profiles.json" | jq -r '.linux_kernel.version // empty')
-            [ -n "$KERNEL_VERSION" ] || { echo "ERROR: 取不到 snapshot 内核版本"; exit 1; }
-
-            SDK_INDEX=$(curl -fsSL --retry 3 "$TARGET_BASE/")
-            SDK_FILE=$(printf '%s\n' "$SDK_INDEX" | grep -oE 'openwrt-sdk-[^"<>]+\.tar\.(zst|xz)' | head -1)
-            [ -n "$SDK_FILE" ] || { echo "ERROR: $TARGET_BASE 没有 SDK"; exit 1; }
-            SDK_WORK="$RUNNER_TEMP/honk-sdk"
-            FEED_SRC="$RUNNER_TEMP/honk-feed-src"
-            mkdir -p "$SDK_WORK"
-            cd "$SDK_WORK"
-            curl -fL --retry 3 --retry-delay 5 -o "$SDK_FILE" "$TARGET_BASE/$SDK_FILE"
-            curl -fsSL --retry 3 -o sha256sums "$TARGET_BASE/sha256sums"
-            # 兼容 GNU sha256sums 的可选 "*" 二进制标记、"./" 路径和 CRLF
-            SDK_SHA=$(awk -v file="$SDK_FILE" '
-              {
-                for (i = 2; i <= NF; i++) {
-                  name = $i
-                  gsub(/\r/, "", name)
-                  sub(/^\*/, "", name)
-                  sub(/^\.\//, "", name)
-                  if (name == file) { print $1; found = 1; exit }
-                }
-              }
-              END { if (!found) exit 1 }
-            ' sha256sums 2>/dev/null || true)
-            if [ -n "$SDK_SHA" ]; then
-              printf '%s  %s\n' "$SDK_SHA" "$SDK_FILE" | sha256sum -c -
-            else
-              echo "WARN 官方 sha256sums 未收录 SDK，改用压缩包完整性与 SDK 内容校验"
-            fi
-            case "$SDK_FILE" in
-              *.zst)
-                zstd -t "$SDK_FILE"
-                tar --zstd -tf "$SDK_FILE" > /dev/null
-                tar --zstd -xf "$SDK_FILE"
-                ;;
-              *.xz)
-                xz -t "$SDK_FILE"
-                tar -xJtf "$SDK_FILE" > /dev/null
-                tar -xJf "$SDK_FILE"
-                ;;
-            esac
-            SDK_DIR=$(find "$SDK_WORK" -mindepth 1 -maxdepth 1 -type d -name '*sdk-*' | head -1)
-            [ -d "$SDK_DIR" ] || { echo "ERROR: SDK 解压失败"; exit 1; }
-            git clone --depth 1 https://github.com/daeuniverse/openwrt-packages.git "$FEED_SRC"
-
-            KDIR=""
-            while IFS= read -r candidate; do
-              if [ -f "$candidate/include/generated/autoconf.h" ]; then
-                KDIR="$candidate"
-                break
-              fi
-            done < <(find "$SDK_DIR/build_dir" -maxdepth 4 -type d -path '*linux-*/linux-*' | sort)
-            [ -n "$KDIR" ] || { echo "ERROR: SDK 里没有准备好的内核头文件"; exit 1; }
-            [ "${KDIR##*/linux-}" = "$KERNEL_VERSION" ] \
-              || { echo "ERROR: SDK 内核 ${KDIR##*/linux-} 与 profiles.json 的 $KERNEL_VERSION 不一致"; exit 1; }
-
-            KERNEL_RELEASE=$(sed -n 's/^#define UTS_RELEASE "\(.*\)"$/\1/p' \
-              "$KDIR/include/generated/utsrelease.h")
-            [ -n "$KERNEL_RELEASE" ] || { echo "ERROR: 取不到 KERNEL_RELEASE"; exit 1; }
-            CROSS_GCC=$(find "$SDK_DIR"/staging_dir/toolchain-*/bin -maxdepth 1 \
-              -name '*-openwrt-linux-musl-gcc' | head -1)
-            [ -n "$CROSS_GCC" ] || { echo "ERROR: SDK 里没有交叉编译器"; exit 1; }
-            CROSS_PREFIX="${CROSS_GCC%gcc}"
-            export STAGING_DIR=$(find "$SDK_DIR/staging_dir" -mindepth 1 -maxdepth 1 \
-              -type d -name 'target-*' | head -1)
-            export STAGING_DIR_HOST="$SDK_DIR/staging_dir/host"
-            [ -d "$STAGING_DIR" ] || { echo "ERROR: SDK 里没有 target staging_dir"; exit 1; }
-
-            CC="${CROSS_PREFIX}gcc"
-            btf_cflags=(
-              -nostdinc
-              -isystem "$("$CC" -print-file-name=include)"
-              -D__KERNEL__
-              -include "$KDIR/include/linux/kconfig.h"
-            )
-            for extra in "$KDIR/include/linux/compiler-version.h" "$KDIR/include/linux/compiler_types.h"; do
-              [ ! -f "$extra" ] || btf_cflags+=(-include "$extra")
-            done
-            btf_cflags+=(
-              -I"$KDIR/arch/arm64/include"
-              -I"$KDIR/arch/arm64/include/generated"
-              -I"$KDIR/include"
-              -I"$KDIR/include/generated"
-              -I"$KDIR/arch/arm64/include/uapi"
-              -I"$KDIR/arch/arm64/include/generated/uapi"
-              -I"$KDIR/include/uapi"
-              -I"$KDIR/include/generated/uapi"
-              -I"$KDIR"
-              -mcpu=cortex-a53
-              -std=gnu11 -funsigned-char -fshort-wchar -fno-common -fno-PIE
-              -O2 -g -gdwarf-4 -fno-eliminate-unused-debug-types
-              -Wno-error -Wno-unused-function -Wno-unused-variable
-            )
-
-            OUT="$RUNNER_TEMP/honk-btf"
-            mkdir -p "$OUT"
-            "$CC" "${btf_cflags[@]}" -c "$FEED_SRC/src/shadow_btf_core.c" -o "$OUT/shadow_btf_core.o"
-            for unit in modules private; do
-              if ! "$CC" "${btf_cflags[@]}" -c "$FEED_SRC/src/shadow_btf_${unit}.c" \
-                -o "$OUT/shadow_btf_${unit}.o" 2> "$OUT/shadow_btf_${unit}.err"; then
-                echo "WARN shadow_btf_${unit}.c 不适用于此 target，按官方流程跳过"
-                sed -n '1,20p' "$OUT/shadow_btf_${unit}.err" || true
-                rm -f "$OUT/shadow_btf_${unit}.o"
-              fi
-            done
-            "${CROSS_PREFIX}ld" -r -o "$OUT/shadow_btf.o" "$OUT"/shadow_btf_*.o
-            "${CROSS_PREFIX}readelf" -S "$OUT/shadow_btf.o" | grep -q '\.debug_info' \
-              || { echo "ERROR: BTF stub 没有 DWARF 信息"; exit 1; }
-
-            if pahole --help 2>&1 | grep -q -- '--btf_encode_detached'; then
-              pahole --btf_encode_detached="$OUT/vmlinux" "$OUT/shadow_btf.o"
-            else
-              pahole -J "$OUT/shadow_btf.o"
-              "${CROSS_PREFIX}objcopy" --dump-section .BTF="$OUT/vmlinux" "$OUT/shadow_btf.o"
-            fi
-            [ -s "$OUT/vmlinux" ] || { echo "ERROR: pahole 没有生成 BTF"; exit 1; }
-            [ "$(od -An -tx1 -N2 "$OUT/vmlinux" | tr -d ' \n')" = "9feb" ] \
-              || { echo "ERROR: 生成的文件不是 raw BTF"; exit 1; }
-            pahole -C sk_buff "$OUT/shadow_btf.o" > /dev/null
-
-            # 用同一 SDK 打出带精确 kernel vermagic 依赖的 apk，不能用 builtin 占位包
-            cd "$SDK_DIR"
-            printf 'src-link local %s\n' "$FEED_SRC" > feeds.conf
-            ./scripts/feeds update local
-            ./scripts/feeds install -p local vmlinux-btf
-            echo 'CONFIG_PACKAGE_vmlinux-btf=m' >> .config
-            make defconfig
-            VMLINUX_BTF_VERSION="$KERNEL_VERSION" \
-            VMLINUX_BTF_KERNEL_RELEASE="$KERNEL_RELEASE" \
-            VMLINUX_BTF_SRC="$OUT/vmlinux" \
-              make package/vmlinux-btf/compile V=s
-            BTF_APK=$(find "$SDK_DIR/bin/packages" -type f -name 'vmlinux-btf-*.apk' | head -1)
-            [ -n "$BTF_APK" ] || { echo "ERROR: 没有生成 vmlinux-btf apk"; exit 1; }
-            mkdir -p "$IB_DIR/packages"
-            cp -f "$BTF_APK" "$IB_DIR/packages/$(basename "$BTF_APK")"
-
-            # 本地 BTF 包未签名；feed 包仍由上面的 daeuniverse 公钥验签
-            sed -i 's|[$](APK) add --arch|$(APK) add --allow-untrusted --arch|' "$IB_DIR/Makefile"
-            {
-              echo "HONK_BTF_SOURCE=sdk-$KERNEL_RELEASE"
-              echo "HONK_BTF_SHA=$(sha256sum "$OUT/vmlinux" | cut -d' ' -f1)"
-            } >> "$GITHUB_ENV"
 
       # =====================================================================
       #  EasyTier（noweb + LuCI + 中文）
@@ -508,7 +321,7 @@ jobs:
           cp -f "pkgs/$MEOW_APK" "packages/meow-${MEOW_VER}.apk"
           cp -f "pkgs/$LUCI_APK" "packages/luci-app-meow-${LUCI_VER}.apk"
 
-          # 上游 apk 未签名，本地包必须放宽校验（honk 步骤可能已经改过）
+          # 上游 apk 未签名，本地包必须放宽校验
           if ! grep -q 'add --allow-untrusted --arch' Makefile; then
             sed -i 's|[$](APK) add --arch|$(APK) add --allow-untrusted --arch|' Makefile
           fi
@@ -531,10 +344,7 @@ jobs:
           cd "$IB_DIR"
           mkdir -p packages
 
-          PACKAGES="$PKGS_BASE $PKGS_PPPOE $PKGS_IPV6 $PKGS_TTYD"
-          if [ "${ENABLE_HONK:-false}" = "true" ]; then
-            PACKAGES="$PACKAGES $HONK_PKGS"
-          fi
+          PACKAGES="$PKGS_BASE $PKGS_PPPOE $PKGS_IPV6"
           if [ "${ENABLE_SINGBOX:-false}" = "true" ]; then
             PACKAGES="$PACKAGES $SINGBOX_PKGS"
           fi
@@ -627,35 +437,6 @@ jobs:
             echo "  OK  未安装 EasyTier（ENABLE_EASYTIER=false）"
           fi
 
-          # ---- honk（可选）----
-          if [ "${ENABLE_HONK:-false}" = "true" ]; then
-            for F in /usr/bin/honk-core /etc/init.d/honk /etc/config/honk \
-                     /etc/honk/config.dae /etc/apk/keys/daeuniverse.pem \
-                     /usr/share/luci/menu.d/luci-app-honk.json \
-                     /usr/share/honk/geoip.dat /usr/share/honk/geosite.dat \
-                     /usr/lib/debug/boot/vmlinux; do need "$F"; done
-            file -b "$TARGET/usr/bin/honk-core" | grep -q aarch64 \
-              || { echo "ERROR: honk-core 不是 aarch64"; exit 1; }
-            if file -b "$TARGET/usr/bin/honk-core" | grep -qi 'ld-linux'; then
-              echo "ERROR: honk-core 是 glibc 版，不能在 OpenWrt(musl) 运行"; exit 1
-            fi
-            [ "$(od -An -tx1 -N2 "$TARGET/usr/lib/debug/boot/vmlinux" | tr -d ' \n')" = "9feb" ] \
-              || { echo "ERROR: vmlinux 不是 raw BTF"; exit 1; }
-            if [ -n "${HONK_BTF_SHA:-}" ]; then
-              [ "$(sha256sum "$TARGET/usr/lib/debug/boot/vmlinux" | cut -d' ' -f1)" = "$HONK_BTF_SHA" ] \
-                || { echo "ERROR: BTF 与 SDK 构建产物不一致"; exit 1; }
-            fi
-            HONK_VERSION=$(awk '$0 == "P:honk" {p=1; next} p && /^V:/ {sub(/^V:/, ""); print; exit}' \
-              "$TARGET/lib/apk/db/installed")
-            echo "HONK_VERSION=${HONK_VERSION:-unknown}" >> "$GITHUB_ENV"
-            echo "  OK  honk ${HONK_VERSION:-unknown}（BTF: ${HONK_BTF_SOURCE:-unknown}）"
-          else
-            if [ -e "$TARGET/usr/bin/honk-core" ]; then
-              echo "ERROR: 没开 ENABLE_HONK，rootfs 里却有 honk"; exit 1
-            fi
-            echo "  OK  未安装 honk（ENABLE_HONK=false）"
-          fi
-
           # ---- LuCI / 拨号 / IPv6 ----
           RPCD=""
           for C in /sbin/rpcd /usr/sbin/rpcd; do
@@ -685,15 +466,6 @@ jobs:
             /www/luci-static/resources/protocol/dhcpv6.js \
             /usr/lib/lua/luci/model/network/proto_dhcpv6.lua
 
-          # ---- ttyd（LuCI 网页终端）----
-          for F in /usr/bin/ttyd /etc/init.d/ttyd /etc/config/ttyd \
-                   /usr/share/luci/menu.d/luci-app-ttyd.json; do need "$F"; done
-          if grep -Eq "option +'interface'? +'@lan'" "$TARGET/etc/config/ttyd"; then
-            echo "  OK  ttyd 默认仅监听 LAN（经 /bin/login 登录）"
-          else
-            echo "  WARN ttyd 默认 interface 不是 @lan，请确认没有暴露到 WAN"
-          fi
-
           # ---- 包与内核模块 ----
           APKDB="$TARGET/lib/apk/db/installed"
           OPKGDB="$TARGET/usr/lib/opkg/status"
@@ -708,10 +480,7 @@ jobs:
             echo "  OK  pkg:$1"
           }
 
-          PKG_CHECK="ppp ppp-mod-pppoe kmod-ppp kmod-pppox kmod-pppoe luci-proto-ppp odhcp6c odhcpd-ipv6only luci-proto-ipv6 ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn"
-          if [ "${ENABLE_HONK:-false}" = "true" ]; then
-            PKG_CHECK="$PKG_CHECK honk luci-app-honk luci-lib-daeuniverse luci-i18n-daeuniverse-zh-cn vmlinux-btf"
-          fi
+          PKG_CHECK="ppp ppp-mod-pppoe kmod-ppp kmod-pppox kmod-pppoe luci-proto-ppp odhcp6c odhcpd-ipv6only luci-proto-ipv6"
           for P in $PKG_CHECK; do need_pkg "$P"; done
 
           for M in ppp_generic.ko pppox.ko pppoe.ko nft_tproxy.ko nft_socket.ko; do
@@ -812,7 +581,6 @@ jobs:
             echo "ubi     : ${UBI_506M}"
             echo "lan ip  : ${LAN_IP}"
             echo "easytier: ${EASYTIER_TAG:-disabled}"
-            echo "honk    : ${HONK_VERSION:-disabled} (BTF ${HONK_BTF_SOURCE:-n/a})"
             echo "sing-box: ${SINGBOX_TAG:-disabled} + momo ${MOMO_VERSION:-n/a}"
             echo "meow    : ${MEOW_TAG:-disabled}"
             echo "build   : $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
@@ -825,7 +593,7 @@ jobs:
         uses: ncipollo/release-action@v1
         with:
           tag: ${{ env.TAG }}
-          name: Netcore N60 Pro 506.5MB (honk + easytier + momo + meow)
+          name: Netcore N60 Pro 506.5MB (easytier + momo + meow)
           artifacts: out/*
           allowUpdates: true
           removeArtifacts: true
@@ -835,30 +603,20 @@ jobs:
             构建源：${{ env.OPENWRT_DISTRIB }}（${{ env.OPENWRT_BUILD }}）｜ 默认 LAN `${{ env.LAN_IP }}`（中文界面）
 
             **预装**
-            - honk `${{ env.HONK_VERSION }}` + luci-app-honk + doona + 中文（含匹配内核的 BTF）
             - 官方 sing-box `${{ env.SINGBOX_TAG }}`（SagerNet/sing-box release，linux-arm64-musl 静态内核，已覆盖 momo 依赖的官方 feed 旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
             - meow `${{ env.MEOW_TAG }}`（aarch64_cortex-a53）+ luci-app-meow
             - EasyTier `${{ env.EASYTIER_TAG }}` noweb（中文）
-            - ttyd + luci-app-ttyd + 中文：LuCI 内网页终端，默认安装并随系统启动
             - UPnP / PPPoE / IPv6 默认开启
             - kmod：mtd-rw / tun / dummy / nft-tproxy,socket,nat,fib / ppp,pppoe,ppox
 
             **sing-box + momo**：`http://${{ env.LAN_IP }}` → 服务 → Momo，默认仅安装、不启动
-            - 三个插件（honk / momo / meow）都默认不启动，请只启用其中一个，避免抢同一批端口与 nft 表
+            - 两个插件（momo / meow）都默认不启动，请只启用其中一个，避免抢同一批端口与 nft 表
             - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像在安装后用 SagerNet/sing-box 官方 release `${{ env.SINGBOX_TAG }}` 的 `linux-arm64-musl` 静态内核覆盖了 `/usr/bin/sing-box`（apk 记录的版本号仍是 feed 的，`apk upgrade sing-box` 会把它换回去，注意别随手升级）
             - sing-box 自带的 `/etc/init.d/sing-box` 已设为默认不启动（其官方默认配置会在 `::8080` 开一个公开 shadowsocks 服务端，务必不要随手开启）
-
-            **ttyd**：LuCI 内网页终端，也可直接访问 `http://${{ env.LAN_IP }}:7681`；默认安装并随系统启动
-            - 默认只监听 LAN，终端经 `/bin/login` 登录（用路由器的 root 密码）；改配置在 `/etc/config/ttyd`
 
             **meow**：`http://${{ env.LAN_IP }}` → 服务 → meow，默认仅安装、不启动
             - 面板默认 `:9090`（首次安装随机生成 API secret），配置在 `/etc/meow/config.yaml`
             - 透明代理需在内核具备 `kmod-nft-tproxy` / `kmod-nft-socket`（已内置）
-
-            **honk**：`http://${{ env.LAN_IP }}` → 服务 → honk，默认仅安装、不启动，初始路由全部直连
-            - 先添加节点/订阅和路由，再在 LuCI 启动及设置开机启动
-            - doona：`http://${{ env.LAN_IP }}:9527/`（首次创建管理员；请用 LAN IP 访问）
-            - honk 当前为 Alpha，首次启用请保留其他管理方式
 
             **刷机**：同为 506M 分区可直接 sysupgrade；从 128M 原厂跨过来必须先刷目标分区表的 recovery，且不保留配置
 
