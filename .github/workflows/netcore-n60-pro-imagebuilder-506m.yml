@@ -8,13 +8,15 @@ name: netcore-n60pro-imagebuilder-506m
 #  预装软件（开关优先级：dispatch 输入 > 仓库变量 > 默认值）
 #    ENABLE_EASYTIER=true   EasyTier（noweb）+ luci-app-easytier + 中文
 #    ENABLE_HONK=true       honk + luci-app-honk + doona + 中文（默认安装，服务默认不启动）
-#    ENABLE_SINGBOX=true    momo + luci-app-momo + 中文 + sing-box-extended 内核替换
+#    ENABLE_SINGBOX=true    momo + luci-app-momo + 中文 + 官方 sing-box 内核替换
 #    ENABLE_MEOW=true       meow (a53 apk) + luci-app-meow（默认安装，服务默认不启动）
+#  （ttyd + luci-app-ttyd + 中文 无开关，默认安装；服务随系统启动）
 #
 #  honk 走 daeuniverse 签名 feed；用同批官方 snapshot SDK 生成精确匹配内核的 vmlinux-btf
-#  momo 走 momomomo.pages.dev 签名 feed；sing-box 内核换成 shtorm-7/sing-box-extended 的 linux-arm64-musl
+#  momo 走 momomomo.pages.dev 签名 feed；sing-box 内核换成 SagerNet/sing-box 官方 release 的 linux-arm64-musl
 #  meow 走 meow-rs/meow-rs 最新 release 的 aarch64_cortex-a53.apk 与 luci-app-meow_all.apk
 #  EasyTier 取上游 latest，无需指定版本
+#  ttyd 取官方 snapshot packages feed；默认仅监听 LAN（@lan），网页终端经 /bin/login 登录
 #
 #  分区：只做 506.5MiB 一种 —— 改 build_dir 里 dtb 的 ubi 分区后重打 FIT
 #  刷机：506M -> 506M 直接 sysupgrade；128M 原厂跨过来必须先刷目标分区表的 recovery
@@ -85,6 +87,8 @@ env:
   PKGS_BASE: luci luci-base luci-mod-network luci-mod-system luci-mod-status luci-theme-bootstrap uhttpd uhttpd-mod-ubus rpcd rpcd-mod-luci rpcd-mod-file rpcd-mod-rrdns luci-compat luci-lua-runtime luci-lib-base luci-lib-ip luci-lib-jsonc luci-lib-nixio libubus-lua libuci-lua luci-i18n-base-zh-cn bash ca-bundle curl firewall4 ip-full kmod-tun kmod-dummy kmod-mtd-rw kmod-nft-tproxy kmod-nft-socket kmod-nft-nat kmod-nft-fib kmod-inet-diag kmod-netlink-diag miniupnpd-nftables luci-app-upnp luci-i18n-upnp-zh-cn
   PKGS_PPPOE: ppp ppp-mod-pppoe kmod-ppp kmod-pppoe kmod-pppox luci-proto-ppp
   PKGS_IPV6: odhcp6c odhcpd-ipv6only luci-proto-ipv6
+  # ttyd：LuCI 内网页终端（ttyd + luci-app-ttyd + 中文）；默认监听 LAN，经 /bin/login 登录
+  PKGS_TTYD: ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn
 
 jobs:
   build:
@@ -389,9 +393,9 @@ jobs:
           echo "EASYTIER_TAG=$TAG" >> "$GITHUB_ENV"
 
       # =====================================================================
-      #  sing-box + momo（momo feed 带官方上游旧版 sing-box，随后换成 extended 内核）
+      #  sing-box + momo（momo feed 带官方上游旧版 sing-box，随后换成官方最新版内核）
       # =====================================================================
-      - name: '[sing-box] 接入 momo feed 并替换为 sing-box-extended 内核'
+      - name: '[sing-box] 接入 momo feed 并替换为官方 sing-box 内核'
         if: env.ENABLE_SINGBOX == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -422,21 +426,21 @@ jobs:
           echo "MOMO_VERSION=${MOMO_VERSION:-unknown}" >> "$GITHUB_ENV"
           echo "SINGBOX_PKGS=momo@momo luci-app-momo@momo luci-i18n-momo-zh-cn@momo" >> "$GITHUB_ENV"
 
-          # ---- sing-box-extended 内核 ----
+          # ---- 官方 sing-box 内核 ----
           # momo 只声明 +sing-box，feed 里装的是官方上游旧版；这里换成
-          # shtorm-7/sing-box-extended 的 linux-arm64-musl 压缩包
+          # SagerNet/sing-box 官方 release 的 linux-arm64-musl 压缩包
           # （Go 静态二进制，Cortex-A53 上可直接跑），解压后覆盖 /usr/bin/sing-box。
           SB_TAG=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
-                     https://api.github.com/repos/shtorm-7/sing-box-extended/releases/latest | jq -r '.tag_name')
-          [ -n "$SB_TAG" ] && [ "$SB_TAG" != "null" ] || { echo "ERROR: 取 sing-box-extended 版本失败"; exit 1; }
+                     https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.tag_name')
+          [ -n "$SB_TAG" ] && [ "$SB_TAG" != "null" ] || { echo "ERROR: 取 sing-box 版本失败"; exit 1; }
           SB_VER="${SB_TAG#v}"
           SB_TARBALL="sing-box-${SB_VER}-linux-arm64-musl.tar.gz"
-          echo "sing-box-extended = $SB_TAG ($SB_TARBALL)"
+          echo "sing-box = $SB_TAG ($SB_TARBALL)"
 
           rm -rf pkgs/sb
           mkdir -p pkgs/sb
           curl -fL --retry 3 --retry-delay 5 -o "pkgs/$SB_TARBALL" \
-            "https://github.com/shtorm-7/sing-box-extended/releases/download/${SB_TAG}/${SB_TARBALL}" \
+            "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/${SB_TARBALL}" \
             || { echo "ERROR: 下载 ${SB_TARBALL} 失败"; exit 1; }
 
           tar -xzf "pkgs/$SB_TARBALL" -C pkgs/sb --strip-components=1
@@ -527,7 +531,7 @@ jobs:
           cd "$IB_DIR"
           mkdir -p packages
 
-          PACKAGES="$PKGS_BASE $PKGS_PPPOE $PKGS_IPV6"
+          PACKAGES="$PKGS_BASE $PKGS_PPPOE $PKGS_IPV6 $PKGS_TTYD"
           if [ "${ENABLE_HONK:-false}" = "true" ]; then
             PACKAGES="$PACKAGES $HONK_PKGS"
           fi
@@ -681,6 +685,15 @@ jobs:
             /www/luci-static/resources/protocol/dhcpv6.js \
             /usr/lib/lua/luci/model/network/proto_dhcpv6.lua
 
+          # ---- ttyd（LuCI 网页终端）----
+          for F in /usr/bin/ttyd /etc/init.d/ttyd /etc/config/ttyd \
+                   /usr/share/luci/menu.d/luci-app-ttyd.json; do need "$F"; done
+          if grep -Eq "option +'interface'? +'@lan'" "$TARGET/etc/config/ttyd"; then
+            echo "  OK  ttyd 默认仅监听 LAN（经 /bin/login 登录）"
+          else
+            echo "  WARN ttyd 默认 interface 不是 @lan，请确认没有暴露到 WAN"
+          fi
+
           # ---- 包与内核模块 ----
           APKDB="$TARGET/lib/apk/db/installed"
           OPKGDB="$TARGET/usr/lib/opkg/status"
@@ -695,7 +708,7 @@ jobs:
             echo "  OK  pkg:$1"
           }
 
-          PKG_CHECK="ppp ppp-mod-pppoe kmod-ppp kmod-pppox kmod-pppoe luci-proto-ppp odhcp6c odhcpd-ipv6only luci-proto-ipv6"
+          PKG_CHECK="ppp ppp-mod-pppoe kmod-ppp kmod-pppox kmod-pppoe luci-proto-ppp odhcp6c odhcpd-ipv6only luci-proto-ipv6 ttyd luci-app-ttyd luci-i18n-ttyd-zh-cn"
           if [ "${ENABLE_HONK:-false}" = "true" ]; then
             PKG_CHECK="$PKG_CHECK honk luci-app-honk luci-lib-daeuniverse luci-i18n-daeuniverse-zh-cn vmlinux-btf"
           fi
@@ -823,16 +836,20 @@ jobs:
 
             **预装**
             - honk `${{ env.HONK_VERSION }}` + luci-app-honk + doona + 中文（含匹配内核的 BTF）
-            - sing-box-extended `${{ env.SINGBOX_TAG }}`（linux-arm64-musl 静态内核，已覆盖 momo 依赖的官方 feed 旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
+            - 官方 sing-box `${{ env.SINGBOX_TAG }}`（SagerNet/sing-box release，linux-arm64-musl 静态内核，已覆盖 momo 依赖的官方 feed 旧版）+ momo `${{ env.MOMO_VERSION }}` + luci-app-momo + 中文
             - meow `${{ env.MEOW_TAG }}`（aarch64_cortex-a53）+ luci-app-meow
             - EasyTier `${{ env.EASYTIER_TAG }}` noweb（中文）
+            - ttyd + luci-app-ttyd + 中文：LuCI 内网页终端，默认安装并随系统启动
             - UPnP / PPPoE / IPv6 默认开启
             - kmod：mtd-rw / tun / dummy / nft-tproxy,socket,nat,fib / ppp,pppoe,ppox
 
             **sing-box + momo**：`http://${{ env.LAN_IP }}` → 服务 → Momo，默认仅安装、不启动
             - 三个插件（honk / momo / meow）都默认不启动，请只启用其中一个，避免抢同一批端口与 nft 表
-            - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像在安装后用 shtorm-7/sing-box-extended `${{ env.SINGBOX_TAG }}` 的 `linux-arm64-musl` 静态内核覆盖了 `/usr/bin/sing-box`（apk 记录的版本号仍是 feed 的，`apk upgrade sing-box` 会把它换回去，注意别随手升级）
+            - momo 的 `+/sing-box` 来自官方 feed，版本旧；本镜像在安装后用 SagerNet/sing-box 官方 release `${{ env.SINGBOX_TAG }}` 的 `linux-arm64-musl` 静态内核覆盖了 `/usr/bin/sing-box`（apk 记录的版本号仍是 feed 的，`apk upgrade sing-box` 会把它换回去，注意别随手升级）
             - sing-box 自带的 `/etc/init.d/sing-box` 已设为默认不启动（其官方默认配置会在 `::8080` 开一个公开 shadowsocks 服务端，务必不要随手开启）
+
+            **ttyd**：LuCI 内网页终端，也可直接访问 `http://${{ env.LAN_IP }}:7681`；默认安装并随系统启动
+            - 默认只监听 LAN，终端经 `/bin/login` 登录（用路由器的 root 密码）；改配置在 `/etc/config/ttyd`
 
             **meow**：`http://${{ env.LAN_IP }}` → 服务 → meow，默认仅安装、不启动
             - 面板默认 `:9090`（首次安装随机生成 API secret），配置在 `/etc/meow/config.yaml`
